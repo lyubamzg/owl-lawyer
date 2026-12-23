@@ -38,6 +38,9 @@ cp -f "$ROOT/app/data/"postal_*.gz "$DEST/app/data/" 2>/dev/null || true
 cp -f "$ROOT/app/data/fssp_departments.json" "$DEST/app/data/" 2>/dev/null || true
 
 # --- архив ---
+# служебный мусор (кэш байт-кода) в пакет не попадает
+find "$DEST" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$DEST" -name '*.py[co]' -type f -delete 2>/dev/null || true
 cd "$WORK"
 rm -f "$ROOT/release/СоваЮрист-пакет.zip"
 zip -q -r -9 "$ROOT/release/СоваЮрист-пакет.zip" "СоваЮрист-пакет"
