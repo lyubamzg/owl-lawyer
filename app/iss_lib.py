@@ -1282,6 +1282,154 @@ def _set_par_text(par, new_text):
         replace_span(par, 0, len(old), new_text)
 
 
+# ─────────────────────────────── адресат в бланке (надпись) ──
+def _xml_par_text(p_el):
+    """Текст абзаца на уровне XML — только свои run'ы, без вложенных."""
+    out = []
+    for r in p_el.findall(qn('w:r')):
+        for t in r.findall(qn('w:t')):
+            out.append(t.text or '')
+    return ''.join(out)
+
+
+def _xml_set_lines(p_el, lines):
+    """Записать строки в абзац (XML-уровень), сохранив оформление run'ов."""
+    ts = []
+    for r in p_el.findall(qn('w:r')):
+        for t in r.findall(qn('w:t')):
+            ts.append(t)
+    if not ts:
+        return False
+    for i, t in enumerate(ts):
+        t.text = lines[i] if i < len(lines) else ''
+    if len(lines) > len(ts):
+        ts[-1].text = (ts[-1].text or '') + ''.join(lines[len(ts):])
+    return True
+
+
+def _xml_par_container(p_el):
+    """Контейнер надписи (w:txbxContent), в котором лежит абзац."""
+    a = p_el.getparent()
+    while a is not None:
+        if a.tag == qn('w:txbxContent'):
+            return a
+        a = a.getparent()
+    return None
+
+
+def _is_separator(text):
+    s = (text or '').strip()
+    return bool(s) and set(s) <= set('-_= ')
+
+
+def _adj_genitive(word):
+    """Мужской род, именительный → родительный: «Тосненский» → «Тосненского»."""
+    low = word.lower()
+    if low.endswith(('ый', 'ой')):
+        return word[:-2] + 'ого'
+    if low.endswith('ий'):
+        prev = word[-3:-2].lower() if len(word) > 2 else ''
+        if prev in 'аеёийьжчшщ':
+            return word[:-2] + 'его'
+        return word[:-2] + 'ого'
+    return word
+
+
+def _recipient_genitive(name):
+    """Название отдела ФССП в родительном падеже.
+
+    «Тосненский районный отдел судебных приставов УФССП России по …» →
+    «Тосненского районного отдела судебных приставов».
+    """
+    text = str(name or '').strip()
+    text = re.sub(r'^[вВ]\s+', '', text)
+    text = re.split(r'\s+УФССП\b', text)[0].strip()
+    m = re.search(r'\bотдел\w*\b', text, re.IGNORECASE)
+    if not m:
+        return text
+    head = text[:m.start()].strip()
+    tail = text[m.start():].strip()
+    words = [_adj_genitive(w) for w in head.split()] if head else []
+    tail_words = tail.split()
+    if tail_words:
+        tail_words[0] = re.sub(r'отдел\w*', 'отдела', tail_words[0],
+                               flags=re.IGNORECASE)
+    return ' '.join(words + tail_words).strip()
+
+
+def _split_recipient_name(name):
+    """Разделить название отдела на две строки бланка.
+
+    «Тосненского районного отдела судебных приставов» →
+    («Тосненского районного», «отдела судебных приставов»).
+    """
+    m = re.search(r'\s(отдел\w*)\s', name)
+    if m:
+        return name[:m.start()].strip(), name[m.start() + 1:].strip()
+    return name.strip(), ''
+
+
+def _split_address(address):
+    """Разделить адрес на две строки бланка: город с улицей — сверху."""
+    parts = [p.strip() for p in str(address or '').split(',') if p.strip()]
+    if not parts:
+        return []
+    idx = next((i for i, p in enumerate(parts)
+                if p.lower().startswith(('г.', 'г '))), None)
+    if idx is None:
+        mid = (len(parts) + 1) // 2
+        return [', '.join(parts[:mid]), ', '.join(parts[mid:])]
+    return [', '.join(parts[idx:]), ', '.join(parts[:idx])]
+
+
+def apply_recipient_block(pars, recipient, recipient_addr=''):
+    """Обновить адресата в бланке — в надписи с отделом ФССП.
+
+    Бланк — плавающая надпись справа: «Руководителю <отдел>», разделитель
+    и адрес. Заголовок письма («Российская Федерация» и строки бланка
+    отправителя) не трогаем.
+    """
+    if not recipient:
+        return False
+    name_lines = _split_recipient_name(_recipient_genitive(recipient))
+    addr_lines = _split_address(recipient_addr)
+    changed = False
+    for par in pars or []:
+        el = getattr(par, '_p', None)
+        if el is None:
+            continue
+        for p_el in el.iter(qn('w:p')):
+            text = _xml_par_text(p_el).strip()
+            if not text.lower().startswith('руководителю'):
+                continue
+            _xml_set_lines(p_el, ['Руководителю ' + name_lines[0],
+                                  name_lines[1]])
+            changed = True
+            box = _xml_par_container(p_el)
+            if box is None:
+                continue
+            box_pars = list(box.iter(qn('w:p')))
+            try:
+                pos = box_pars.index(p_el)
+            except ValueError:
+                continue
+            # адрес — строки после разделителя «------»
+            sep = None
+            for k in range(pos + 1, len(box_pars)):
+                if _is_separator(_xml_par_text(box_pars[k])):
+                    sep = k
+                    break
+            if sep is None:
+                continue
+            addr_pars = box_pars[sep + 1:]
+            for i, ap in enumerate(addr_pars):
+                if addr_lines and i < len(addr_lines):
+                    _xml_set_lines(ap, [addr_lines[i]])
+                else:
+                    _xml_set_lines(ap, [''])
+    return changed
+
+
 def _replace_all_in_pars(pars, old, new):
     if not old or not new or old == new:
         return
@@ -1361,6 +1509,8 @@ def org_name_parts(short):
 def apply_iss_header(pars, row, settings, template_requisites=None):
     """Заполнить шапку заявления: адресат ФССП и реквизиты взыскателя.
 
+    Адресат пишется в бланк — надпись с отделом ФССП; первые строки
+    письма («Российская Федерация», бланк отправителя) не меняются.
     Значения листа «Настройки» имеют приоритет (это ручная правка юриста);
     если они пустые — берутся данные, распознанные из судебного приказа.
     """
@@ -1376,12 +1526,9 @@ def apply_iss_header(pars, row, settings, template_requisites=None):
         found = detect_fssp(d.get('суд', ''), d.get('адрес', ''))
         recipient = found.get('получатель', '')
         recipient_addr = recipient_addr or found.get('адрес_получателя', '')
-    if recipient:
-        title = recipient if recipient.lower().startswith('в ') else 'В ' + recipient
-        if pars:
-            _set_par_text(pars[0], title)
-        if len(pars) > 1:
-            _set_par_text(pars[1], recipient_addr)
+    # Адресат — в бланке (надпись с отделом ФССП). Строки письма
+    # («Российская Федерация», бланк отправителя) не трогаем.
+    apply_recipient_block(pars, recipient, recipient_addr)
 
     # ── взыскатель ──
     short = _first_nonempty(s.get('взыскатель'), d.get('взыскатель'),
