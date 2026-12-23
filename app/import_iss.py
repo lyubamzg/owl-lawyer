@@ -2,11 +2,13 @@
 # -*- coding: utf-8 -*-
 """Загрузка данных в раздел «Исполнительное производство».
 
-Принимает файлы, выбранные в приложении:
-  *.pdf  — сканы судебных приказов: приложение распознаёт их (OCR) и
-            вытаскивает номер дела, дату, должников, адрес, суммы;
-  *.xlsx — готовый реестр исполнительных документов в ФССП;
-  *.docx — шаблоны заявлений (необязательно: есть свои в iss-templates/).
+Принимает файлы и папки, выбранные в приложении:
+  pdf, jpg/png/tif/bmp — сканы и фотографии судебных приказов: приложение
+            распознаёт их (OCR) и вытаскивает номер дела, дату, должников,
+            адрес, суммы;
+  xlsx/xls/ods/csv — готовый реестр исполнительных документов в ФССП;
+  docx/doc/rtf/odt — шаблоны заявлений (необязательно: есть свои в
+            iss-templates/).
 
 Результат — книга iss-input.xlsx, лист «Заявления»: одна строка на
 должника. Данные из разных файлов дописываются в конец списка.
@@ -18,6 +20,7 @@ from pathlib import Path
 
 import openpyxl
 
+import doc_formats as df
 import iss_lib as il
 
 BASE = Path(__file__).resolve().parent
@@ -115,15 +118,15 @@ def parse_registry(path):
     return rows, warnings
 
 
-def parse_orders_pdf(path):
-    """Сканы судебных приказов → (строки, предупреждения).
+def parse_orders_scan(path):
+    """Сканы и фотографии судебных приказов → (строки, предупреждения).
 
     Один и тот же приказ может быть отсканирован дважды — такие строки
     пропускаем (по номеру дела и дате).
     """
     warnings = []
     try:
-        pages = il.ocr_pdf(path)
+        pages = il.ocr_scan(path)
     except Exception as ex:  # noqa: BLE001
         return [], ['не удалось распознать %s: %s' % (path.name, ex)]
     rows = []
@@ -150,20 +153,27 @@ def parse_orders_pdf(path):
             warnings.append('страница %d: не нашли ФИО должника — '
                             'пропущена' % n)
             continue
-        # один судебный приказ — одна строка: все солидарные должники
-        # перечисляются в одной графе «ФИО должника»
-        rows.append({
-            'фио': ', '.join(names),
-            'адрес': parsed.get('адрес', ''),
-            'номер': parsed.get('номер_дела', ''),
-            'дата': parsed.get('дата', ''),
-            'суд': parsed.get('суд', ''),
-            'сумма': parsed.get('сумма', ''),
-            'госпошлина': parsed.get('госпошлина', ''),
-            'период': parsed.get('период', ''),
-            'вид': 'судебный приказ',
-            'примечание': 'стр. %d' % n,
-        })
+        # один должник — одна строка, то есть отдельное заявление.
+        # При нескольких солидарных должниках создаём заявление на каждого.
+        for idx, name in enumerate(names, 1):
+            note = 'стр. %d' % n
+            if len(names) > 1:
+                note += ', должник %d из %d' % (idx, len(names))
+            row = {
+                'фио': name,
+                'адрес': parsed.get('адрес', ''),
+                'номер': parsed.get('номер_дела', ''),
+                'дата': parsed.get('дата', ''),
+                'суд': parsed.get('суд', ''),
+                'сумма': parsed.get('сумма', ''),
+                'госпошлина': parsed.get('госпошлина', ''),
+                'период': parsed.get('период', ''),
+                'вид': 'судебный приказ',
+                'примечание': note,
+            }
+            for key in il.EXTRA_DOC_KEYS:
+                row[key] = parsed.get(key, '')
+            rows.append(row)
     return rows, warnings
 
 
@@ -182,13 +192,28 @@ def _set_setting(ws, key, value):
 
 
 def main(argv):
-    files = [Path(a) for a in argv[1:]]
-    pdfs = [f for f in files if f.suffix.lower() == '.pdf']
-    books = [f for f in files if f.suffix.lower() in ('.xlsx', '.xlsm', '.ods')]
-    templates = [f for f in files if f.suffix.lower() == '.docx']
-    if not pdfs and not books:
-        print('Нужен PDF со сканами судебных приказов или Excel с реестром.')
-        print('Пример: python3 import_iss.py "приказы.pdf" "реестр ФССП.xlsx"')
+    docs, skipped = df.collect(argv[1:])
+    scans = [f for f in docs if df.ext_of(f) in df.SCAN_EXT]
+    books = [f for f in docs if df.ext_of(f) in df.EXCEL_EXT]
+    templates = [f for f in docs if df.ext_of(f) in df.WORD_EXT]
+    used = {id(f) for f in scans + books + templates}
+    other = [f for f in docs if id(f) not in used]
+    warnings = []
+    for path, reason in skipped:
+        warnings.append('%s: %s' % (path.name, reason))
+        print('Пропущен файл «%s» — %s' % (path.name, reason))
+    for path in other:
+        warnings.append('%s: формат %s в этом разделе не используется'
+                        % (path.name, df.describe(path)))
+        print('Файл «%s» прочитан, но в этом разделе не используется (%s).'
+              % (path.name, df.describe(path)))
+
+    if not scans and not books and not templates:
+        print('Не выбрано ни одного документа. Сова читает:')
+        print('  • сканы и фото — pdf, jpg, png, tif, bmp;')
+        print('  • Word — docx, doc, rtf, odt;')
+        print('  • Excel — xlsx, xls, ods, csv; текст — txt.')
+        print('Можно выбрать папку целиком — файлы из неё загрузятся.')
         return 2
 
     if not BOOK.exists():
@@ -196,16 +221,25 @@ def main(argv):
         create_iss_workbook.build(BOOK)
 
     new_rows = []
-    warnings = []
 
-    for pdf in pdfs:
-        rows, warns = parse_orders_pdf(pdf)
+    for scan in scans:
+        rows, warns = parse_orders_scan(scan)
         new_rows.extend(rows)
-        warnings.extend('%s: %s' % (pdf.name, w) for w in warns)
-        print('Распознано приказов в «%s»: %d' % (pdf.name, len(rows)))
+        warnings.extend('%s: %s' % (scan.name, w) for w in warns)
+        print('Распознано приказов в «%s»: %d' % (scan.name, len(rows)))
 
     for book in books:
-        rows, warns = parse_registry(book)
+        source = book
+        try:
+            if df.ext_of(book) not in ('.xlsx', '.xlsm'):
+                source = df.to_xlsx(book)
+                print('Приведён к Excel: %s' % book.name)
+        except Exception as ex:  # noqa: BLE001
+            warnings.append('%s: не удалось прочитать таблицу — %s'
+                            % (book.name, ex))
+            print('! %s: не удалось прочитать таблицу — %s' % (book.name, ex))
+            continue
+        rows, warns = parse_registry(source)
         for rec in rows:
             new_rows.append({
                 'фио': str(rec.get('фио') or '').strip(),
@@ -223,12 +257,22 @@ def main(argv):
         warnings.extend('%s: %s' % (book.name, w) for w in warns)
         print('Прочитано строк реестра из «%s»: %d' % (book.name, len(rows)))
 
-    # шаблоны юриста — в папку раздела
+    # шаблоны юриста — в папку раздела (Word любого формата → .docx)
     il.TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
     for tpl in templates:
-        dst = il.TEMPLATE_DIR / tpl.name
-        shutil.copy2(tpl, dst)
-        print('Шаблон: %s' % tpl.name)
+        source = tpl
+        try:
+            if df.ext_of(tpl) != '.docx':
+                source = df.to_docx(tpl)
+        except Exception as ex:  # noqa: BLE001
+            warnings.append('%s: шаблон не удалось привести к Word — %s'
+                            % (tpl.name, ex))
+            print('! %s: шаблон не удалось привести к Word — %s'
+                  % (tpl.name, ex))
+            continue
+        dst = il.TEMPLATE_DIR / (tpl.stem + '.docx')
+        shutil.copy2(source, dst)
+        print('Шаблон: %s' % dst.name)
 
     wb = openpyxl.load_workbook(BOOK)
     import create_iss_workbook
@@ -237,6 +281,7 @@ def main(argv):
         create_iss_workbook.build(BOOK)
         wb = openpyxl.load_workbook(BOOK)
     ws = wb['Заявления']
+    il.ensure_doc_headers(ws)
 
     # дописываем новые строки в конец
     start = ws.max_row
@@ -261,6 +306,7 @@ def main(argv):
             rec.get('суд') or '',
             rec.get('примечание') or '',
         ]
+        values.extend(rec.get(key) or '' for key in il.EXTRA_DOC_KEYS)
         for i, v in enumerate(values, 1):
             ws.cell(row=row_no, column=i, value=v)
         if not rec.get('адрес'):
@@ -285,6 +331,11 @@ def main(argv):
     lines = ['ЗАГРУЗКА ДАННЫХ — ИСПОЛНИТЕЛЬНОЕ ПРОИЗВОДСТВО', '=' * 44, '']
     lines.append('Книга: %s' % il.BOOK)
     lines.append('Записано строк: %d' % len(new_rows))
+    lines.append('Обработано файлов: сканы и фото — %d, реестры Excel — %d, '
+                 'шаблоны Word — %d' % (len(scans), len(books), len(templates)))
+    if not new_rows and (scans or books):
+        lines.append('Данных не записалось: проверьте, что в файлах есть '
+                     'судебные приказы или строки реестра.')
     lines.append('')
     lines.append('ЧТО ПРОВЕРИТЬ В ТАБЛИЦЕ:')
     lines.append('  • лист «Заявления» — ФИО, адрес, номер документа, суммы;')

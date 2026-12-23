@@ -419,6 +419,31 @@ def fem_heuristic(fio):
     return looks_female(fio)
 
 
+DEATH_IN_F9_RE = re.compile(r'(?i)выписан[аи]?\s+по\s+смерти')
+HEIR_DEAD_RE = re.compile(
+    r'Выдана\s+гр[а-яё.]*\s+([А-ЯЁ][^\n(]{3,70}?)[\s(]*\(?\s*умер\w*', re.IGNORECASE)
+
+
+def f9_dead_subject(text):
+    """ФИО умершего, на которого выдана справка Ф-9 (или '').
+
+    Нужен, чтобы умерший «хозяин» справки не попал в документ нанимателя
+    как совершеннолетний член семьи."""
+    text = str(text or '')
+    hm = HEIR_DEAD_RE.search(text)
+    if hm:
+        fio = re.sub(r'\s*\d{2}[.,]\d{2}[.,]\d{4}.*$', '', hm.group(1))
+        return re.sub(r'\s+', ' ', fio).strip()
+    m = DEATH_IN_F9_RE.search(text)
+    if not m:
+        return ''
+    hm = re.search(r'Гр\.?\s+([А-ЯЁ][^\n]{3,80})', text[:m.start()])
+    if hm:
+        fio = re.sub(r'\s*\d{2}[.,]\d{2}[.,]\d{4}.*$', '', hm.group(1))
+        return re.sub(r'\s+', ' ', fio).strip()
+    return ''
+
+
 def resolve_graph_person(gname, dlist, warnings, ls):
     """Лицо из графы Ф-9 → словарь person; паспорт/др.р. подтягиваются из листа «Должники»."""
     key = fio_key(gname)
@@ -559,17 +584,26 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             if ent.get('graph'):
                 graphs += [g.strip() for g in str(ent['graph']).split(';') if g.strip()]
         graphs = list(dict.fromkeys(graphs))
-        # если в заявлении указан ответчик (из портянки) — документ собирается
-        # на него одного, без разделения по графе Ф-9
-        sp_graph_mode = typ == 'СП' and bool(graphs) and not resp_names
-        isk_graph_mode = typ == 'ИСК' and bool(graphs) and not resp_names
+        # НАНИМАТЕЛЬ (правило юриста): в документ включаются наниматель и все
+        # совершеннолетние члены его семьи, указанные в справке Ф-9.
+        tenant_mode = cat == 'наниматель'
+        dead_f9 = []
+        if tenant_mode:
+            for ent in (f9 or {}).get(ls, []):
+                dfio = f9_dead_subject(ent.get('text') or '')
+                if dfio:
+                    dead_f9.append(dfio)
+        # для остальных категорий (собственник) — как раньше: если в заявлении
+        # указан ответчик из портянки, документ собирается только на него
+        sp_graph_mode = typ == 'СП' and bool(graphs) and not resp_names and not tenant_mode
+        isk_graph_mode = typ == 'ИСК' and bool(graphs) and not resp_names and not tenant_mode
         if sp_graph_mode and len(graphs) > 1:
             warnings.append(f'Заявление {n} (ЛС {ls}): {len(graphs)} лиц(а) в графе Ф-9 — '
                             'судебный приказ формируется ОТДЕЛЬНО на каждого.')
         if isk_graph_mode:
             warnings.append(f'Заявление {n} (ЛС {ls}): из Ф-9 взяты собственник/наниматель '
                             '(графа) и совершеннолетние зарегистрированные — одним иском.')
-        if resp_names and len(graphs) > 1:
+        if resp_names and len(graphs) > 1 and not tenant_mode:
             others = [g for g in graphs if not any(same_fio(g, rn) for rn in resp_names)]
             if others:
                 warnings.append(f'Заявление {n} (ЛС {ls}): в графе Ф-9 ещё лица ('
@@ -589,18 +623,46 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
         persons = []
         fios = set()
         found_resp = set()
+        dead_resp = []          # наниматель скончался — в документ не включается
         for dd in dlist:
             fio = re.sub(r'\s+', ' ', cell_str(dd.get('ФИО полностью')))
             pol = cell_str(dd.get('Пол')).lower()[:1]
             fem = pol == 'ж' or (pol != 'м' and looks_female(fio)) if fio else False
             graph_mode = sp_graph_mode or isk_graph_mode
-            # ответчик заявления (из портянки) — только он и входит в документ
+            dr = parse_date(dd.get('Дата рождения'))
+            # ответчик заявления (из портянки) — входит в документ всегда
             is_resp = bool(resp_names) and any(same_fio(fio, rn) for rn in resp_names)
-            if is_resp:
+            # наниматель скончался — в документ его не включаем (правило юриста);
+            # остаются совершеннолетние члены его семьи из Ф-9
+            if tenant_mode and is_resp and dead_note:
+                warnings.append(f'Заявление {n} (ЛС {ls}): наниматель «{fio}» умер(ла) '
+                                f'({dead_note}) — в документ не включён(а).')
+                dead_resp.append(fio)
+                continue
+            # член семьи нанимателя из Ф-9: совершеннолетний и не умерший
+            is_family = False
+            if tenant_mode and fio and not is_resp:
+                if any(same_fio(fio, df) for df in dead_f9):
+                    warnings.append(f'Заявление {n} (ЛС {ls}): «{fio}» умер(ла) (по справке Ф-9) — '
+                                    'в документ не включён(а).')
+                    continue
+                if dr is not None and age_years(dr) < MINOR_AGE:
+                    warnings.append(f'Заявление {n} (ЛС {ls}): исключён из документа '
+                                    f'(несовершеннолетний, {age_years(dr)} лет): {fio}, '
+                                    f'{dr.strftime("%d.%m.%Y")}.')
+                    continue
+                if dr is None:
+                    is_family = True
+                    warnings.append(f'Заявление {n} (ЛС {ls}): у «{fio}» (член семьи нанимателя) '
+                                    'не распознана дата рождения — включён в документ как '
+                                    'совершеннолетний, проверьте возраст вручную.')
+                elif age_years(dr) >= MINOR_AGE:
+                    is_family = True
+            if is_resp or is_family:
                 used = True
             else:
                 used = not graph_mode or fio_key(fio) in graph_keys
-            if resp_names and fio and not is_resp:
+            if resp_names and fio and not is_resp and not is_family:
                 continue        # в документ по этому заявлению входит только ответчик
             if not fio:
                 err(f'Лист «Должники», строка {dd["_row"]}: пустое ФИО (ЛС «{ls}»).')
@@ -628,7 +690,6 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
                 continue
             if CYR.search(fio) and LAT.search(fio):
                 warnings.append(f'Лист «Должники», строка {dd["_row"]}: в ФИО «{fio}» смешаны русские и латинские буквы — проверьте.')
-            dr = parse_date(dd.get('Дата рождения'))
             if dr is None:
                 # где искать: в справке Ф-9 по этому ЛС (страница) или в самой справке
                 src = ''
@@ -647,13 +708,16 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
                     warnings.append(f'Заявление {n} (ЛС {ls}): у ответчика «{fio}» нет даты '
                                     'рождения — документ собран без неё, впишите дату вручную '
                                     'на листе «Должники» до подачи.')
+                elif is_family:
+                    pass          # включён в документ, предупреждение выше
                 elif used or (not graph_mode and not resp_names):
                     err(msg)
                 else:
                     warnings.append(f'ЛС {ls}: у «{fio}» нет даты рождения, но лицо не входит '
                                     f'в {typ} — на сбор не влияет.')
             if (dr is not None and age_years(dr) < MINOR_AGE
-                    and fio_key(fio) not in graph_keys and not is_resp):
+                    and not is_resp
+                    and (tenant_mode or fio_key(fio) not in graph_keys)):
                 # несовершеннолетний, зарегистрированный в квартире, в судебный
                 # документ не включается (в книге «Должники» строка остаётся)
                 warnings.append(f'ЛС {ls}: исключён из документа (несовершеннолетний, '
@@ -666,12 +730,15 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             person = {'fio': fio, 'fem': fem, 'dr': dr,
                       'place': cell_str(dd.get('Место рождения')),
                       'pasport': cell_str(dd.get('Паспорт (кем и когда выдан)'))}
-            if is_resp and dr is None:
-                # у ответчика нет даты рождения — документ собирается без неё,
+            if is_family:
+                person['family'] = True
+            if (is_resp or is_family) and dr is None:
+                # нет даты рождения — документ собирается без неё,
                 # но в реестре и отчёте он помечен как требующий дополнения
                 person['no_dr'] = True
-            if is_resp and dead_note:
-                # умерший должник: документ — на неизвестных наследников
+            if is_resp and dead_note and not tenant_mode:
+                # умерший должник-собственник: документ — на неизвестных наследников
+                # (для нанимателя умерший в документ не включается — см. выше)
                 person['deceased'] = True
                 person['deceased_fio'] = fio
                 person['deceased_note'] = dead_note
@@ -691,9 +758,26 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             persons.append(person)
             if is_resp:
                 found_resp.add(fio_key(fio))
+        if tenant_mode and resp_names and len(persons) > 1:
+            # наниматель (ответчик из портянки) — первым: по нему имя файла и шапка
+            first = [q for q in persons
+                     if any(same_fio(q.get('deceased_fio') or q['fio'], rn) for rn in resp_names)]
+            if first:
+                persons = first + [q for q in persons if not any(q is f for f in first)]
+        if tenant_mode:
+            fam = [q['fio'] for q in persons
+                   if not any(same_fio(q.get('deceased_fio') or q['fio'], rn)
+                              for rn in resp_names)]
+            if fam:
+                warnings.append(f'Заявление {n} (ЛС {ls}): наниматель — в документ включены '
+                                'совершеннолетние члены семьи из Ф-9: ' + ', '.join(fam) + '.')
+        if tenant_mode and not persons:
+            err(f'Заявление {n} (строка {row}, ЛС {ls}): наниматель скончался или исключён, '
+                'совершеннолетних членов семьи в справке Ф-9 не найдено — документ не сформирован.')
         if resp_names:
             missing = [rn for rn in resp_names
-                       if not any(same_fio(rn, q.get('deceased_fio') or q['fio']) for q in persons)]
+                       if not any(same_fio(rn, q.get('deceased_fio') or q['fio']) for q in persons)
+                       and not (tenant_mode and any(same_fio(rn, d) for d in dead_resp))]
             if missing:
                 err(f'Заявление {n} (строка {row}): ответчик «{", ".join(missing)}» не найден '
                     'на листе «Должники» — впишите его (лицевой счёт, ФИО полностью, дата '
@@ -848,9 +932,11 @@ def apply_jurisdiction(docs, cfg, warnings):
             if not idx and postal_index is not None:
                 # ГАС «Правосудие» не ответил — берём индекс из локальной
                 # базы почтовых индексов РФ (работает без сети)
-                idx3, level3 = postal_index.from_base(addr)
+                idx3, level3, vague3 = postal_index.from_base(addr)
                 if idx3:
-                    idx, level, src = idx3, level3, 'локальная база индексов ОПС'
+                    idx, level = idx3, level3
+                    src = ('локальная база индексов ОПС' +
+                           ('; индекс населённого пункта, уточнить по дому' if vague3 else ''))
             if not idx and postrf_index is not None:
                 # ГАС «Правосудие» не ответил или не нашёл — берём индекс
                 # с сайта «Почты России» (тот же справочник ФИАС, открытый доступ)
@@ -924,10 +1010,26 @@ def intro_text(vz):
             'судебных приказов и исковых заявлений от имени и в интересах поставщиков.')
 
 
-def housing_text(typ, cat, housing, n_persons):
+def housing_text(typ, cat, housing, n_persons, persons=None):
     person = 'Должник' if typ == 'СП' else 'Ответчик'
     plural_person = 'Должники' if typ == 'СП' else 'Ответчики'
     who = f'{person} является' if n_persons == 1 else f'{plural_person} являются'
+    if cat == 'наниматель' and persons is not None:
+        n_family = sum(1 for p in persons if p.get('family'))
+        if n_family:
+            n_tenant = n_persons - n_family
+            if n_tenant == 0:
+                if n_persons == 1:
+                    return (f'{person} является совершеннолетним членом семьи нанимателя '
+                            f'{housing} по вышеуказанному адресу.')
+                return (f'{plural_person} являются совершеннолетними членами семьи нанимателя '
+                        f'{housing} по вышеуказанному адресу.')
+            if n_tenant == 1:
+                return (f'{person} является нанимателем {housing} по вышеуказанному адресу; '
+                        f'совершеннолетние члены семьи нанимателя, указанные в справке формы 9, '
+                        f'несут солидарную ответственность по обязательствам нанимателя.')
+            return (f'{plural_person} являются нанимателями {housing} и совершеннолетними '
+                    f'членами семьи нанимателя по вышеуказанному адресу.')
     form = 'нанимателем' if n_persons == 1 else 'нанимателями'
     if cat == 'собственник':
         form = 'собственником' if n_persons == 1 else 'собственниками'
@@ -1198,7 +1300,7 @@ def build_docx(c, cfg, out_path):
 
     # --- мотивировка ---
     add_par(doc, intro_text(vz))
-    add_par(doc, housing_text(c['typ'], c['cat'], c['housing'], len(c['persons'])))
+    add_par(doc, housing_text(c['typ'], c['cat'], c['housing'], len(c['persons']), c['persons']))
     add_par(doc, f'Открыт отдельный лицевой счет № {c["ls"]}.')
     dolg_phrase = ('задолженность должника перед истцом составляет' if c['typ'] == 'СП'
                    else 'задолженность ответчика перед истцом составляет')

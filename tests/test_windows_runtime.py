@@ -40,6 +40,19 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(os.environ['PATH'].split(os.pathsep), [str(tools), 'original-path'])
         self.assertEqual(os.environ['TESSDATA_PREFIX'], str(model))
 
+    def test_relative_paths_make_package_relocatable(self):
+        tools = self.root / 'tools' / 'tesseract'; tools.mkdir(parents=True)
+        model = self.root / 'tessdata'; model.mkdir()
+        office = self.root / 'tools' / 'libreoffice' / 'program' / 'soffice.exe'
+        office.parent.mkdir(parents=True); office.touch()
+        self.write_config({'tool_dirs': ['tools/tesseract'],
+                           'tessdata_dir': 'tessdata',
+                           'soffice': 'tools/libreoffice/program/soffice.exe'})
+        platform.configure_windows_tools()
+        self.assertEqual(os.environ['PATH'].split(os.pathsep)[0], str(tools))
+        self.assertEqual(os.environ['TESSDATA_PREFIX'], str(model))
+        self.assertEqual(platform.soffice_cmd(), str(office))
+
     def test_broken_config_does_not_break_startup(self):
         (self.root / 'runtime-tools.json').write_text('{bad json')
         self.assertEqual(platform.configure_windows_tools(), {})

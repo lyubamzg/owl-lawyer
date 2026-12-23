@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """Загрузка списка должников в раздел «Досудебные претензии».
 
-Принимает файлы, выбранные в приложении:
-  *.xlsx — список должников (лицевой счёт, ФИО, адрес, сумма);
-  *.docx — шаблон претензии (необязательно: если его нет, берётся шаблон
-            рядом с программой; см. pretension-templates/).
+Принимает файлы и папки, выбранные в приложении:
+  xlsx/xls/ods/csv — список должников (лицевой счёт, ФИО, адрес, сумма);
+  docx/doc/rtf/odt — шаблон претензии (необязательно: если его нет, берётся
+            шаблон рядом с программой; см. pretension-templates/).
 
 Список читается как есть: шапки может не быть, пустые строки пропускаются,
 по одной строке — одна претензия.
@@ -17,6 +17,7 @@ from pathlib import Path
 
 import openpyxl
 
+import doc_formats as df
 import pretension_lib as pl
 
 BASE = Path(__file__).resolve().parent
@@ -131,14 +132,29 @@ def _set_stored(ws, key, value):
 
 
 def main(argv):
-    files = [Path(a) for a in argv[1:]]
-    lists = [f for f in files if f.suffix.lower() in ('.xlsx', '.xlsm', '.ods')]
-    templates = [f for f in files if f.suffix.lower() == '.docx']
+    docs, skipped = df.collect(argv[1:])
+    lists = [f for f in docs if df.ext_of(f) in df.EXCEL_EXT]
+    templates = [f for f in docs if df.ext_of(f) in df.WORD_EXT]
+    used = {id(f) for f in lists + templates}
+    for path, reason in skipped:
+        print('Пропущен файл «%s» — %s' % (path.name, reason))
+    for path in docs:
+        if id(path) not in used:
+            print('Файл «%s» прочитан, но в этом разделе не используется (%s).'
+                  % (path.name, df.describe(path)))
     if not lists:
-        print('Нужен файл Excel со списком должников (xlsx).')
+        print('Нужен файл Excel со списком должников (xlsx, xls, ods, csv).')
         print('Пример: python3 import_pretension.py "список должников.xlsx"')
+        print('Можно выбрать и папку целиком — файлы из неё загрузятся.')
         return 2
     list_path = lists[0]
+    if df.ext_of(list_path) not in ('.xlsx', '.xlsm'):
+        try:
+            list_path = df.to_xlsx(list_path)
+            print('Список приведён к Excel: %s' % lists[0].name)
+        except Exception as ex:  # noqa: BLE001
+            print('! Не удалось прочитать список — %s' % ex)
+            return 2
     if not BOOK.exists():
         import create_pretension_workbook
         create_pretension_workbook.build(BOOK)
@@ -149,10 +165,17 @@ def main(argv):
     addresses = [str(r.get('адрес') or '') for r in rows]
     template = None
     if templates:
-        template = pl.TEMPLATE_DIR / templates[0].name
+        source = templates[0]
+        try:
+            if df.ext_of(source) != '.docx':
+                source = df.to_docx(source)
+        except Exception as ex:  # noqa: BLE001
+            print('! Шаблон не удалось привести к Word — %s' % ex)
+            source = templates[0]
+        template = pl.TEMPLATE_DIR / (templates[0].stem + '.docx')
         pl.TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(templates[0], template)
-        print('Шаблон претензии: %s' % templates[0].name)
+        shutil.copy2(source, template)
+        print('Шаблон претензии: %s' % template.name)
     else:
         template = pl.pick_template({}, addresses)
 

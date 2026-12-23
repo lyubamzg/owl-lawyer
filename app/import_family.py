@@ -28,16 +28,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
 import platform_utils
+import doc_formats as df
 
 BASE = Path(__file__).resolve().parent
 ANKETA = BASE / 'family-questionnaire.xlsx'
 SRC_DIR = BASE / 'scans-family'
 OUT_DIR = BASE / 'output' / 'ocr-family'
 
-IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.pdf'}
+IMAGE_EXT = df.IMAGE_EXT | {'.pdf'}
 # электронные документы: Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods), текст
-DOC_EXT = IMAGE_EXT | {'.docx', '.doc', '.rtf', '.odt',
-                       '.xlsx', '.xls', '.ods', '.txt', '.csv'}
+DOC_EXT = df.DOC_EXT
 
 # ------------------------------------------------------------------ regex ----
 # База та же, что в ocr_debtors.py / import_housing.py, но с учётом капризов
@@ -638,12 +638,9 @@ def main():
         print('Создан анкета: «family-questionnaire.xlsx» (без тестовых строк).')
 
     if args:
-        files = []
-        for p in args:
-            p = Path(p) if Path(p).exists() else BASE / p
-            files += (sorted(p.iterdir()) if p.is_dir() else [p])
-        files = [p for p in files if p.exists()
-                 and p.suffix.lower() in DOC_EXT and not p.name.startswith('~')]
+        files, skipped = df.collect(args)
+        for p, reason in skipped:
+            print('Пропущен файл «%s» — %s' % (p.name, reason))
     else:
         SRC_DIR.mkdir(exist_ok=True)
         files = sorted(p for p in SRC_DIR.iterdir()

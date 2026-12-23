@@ -67,6 +67,8 @@ cp -n "$SRC/app/iss-templates/"*.docx "$DEST/iss-templates/" 2>/dev/null
 mkdir -p "$DEST/data"
 cp -n "$SRC/app/data/postal_base.json.gz" "$SRC/app/data/postal_streets.txt.gz" \
       "$DEST/data/" 2>/dev/null
+# Справочник отделов ФССП — нужен для подстановки адресата в заявления.
+cp -n "$SRC/app/data/fssp_departments.json" "$DEST/data/" 2>/dev/null
 mkdir -p "$POD/incoming"
 cp -n "$SRC/templates/"*.doc "$POD/"
 cp -f "$SRC/incoming/README.txt" "$POD/incoming/" 2>/dev/null

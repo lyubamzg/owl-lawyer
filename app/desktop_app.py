@@ -16,10 +16,12 @@ import threading
 import queue
 import time
 import sys
+import json
 from pathlib import Path
 
 import platform_utils
 import features
+import doc_formats as df
 
 import tkinter as tk
 from tkinter import messagebox, filedialog, font as tkfont
@@ -402,12 +404,61 @@ def папка_загрузок():
     return home
 
 
-def ask_documents(initial=None):
+# ─── память о последней папке: окно выбора открывается там же, где в прошлый раз ───
+CONFIG_DIR = Path.home() / '.config' / 'sova-yurist'
+
+
+def _last_folders_file():
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        return CONFIG_DIR / 'last-folders.json'
+    except OSError:
+        return None
+
+
+def load_last_folder(key):
+    """Папка, из которой в прошлый раз брали документы для этого раздела."""
+    path = _last_folders_file()
+    if not path or not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    value = data.get(key) if isinstance(data, dict) else None
+    if value and Path(value).is_dir():
+        return Path(value)
+    return None
+
+
+def save_last_folder(key, folder):
+    """Запоминаем папку — в следующий раз список откроется сразу с документами."""
+    path = _last_folders_file()
+    if not path:
+        return
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[key] = str(folder)
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding='utf-8')
+    except OSError:
+        pass
+
+
+def ask_documents(initial=None, key=None):
     """Окно выбора документов со своим списком: Ctrl+A выделяет всё.
 
     Системное окно выбора файлов на некоторых системах не понимает Ctrl+A,
     поэтому список файлов в папке рисуем сами. Показываем ЛЮБЫЕ файлы —
     импортёр разберётся с форматами сам.
+
+    Возвращает {'files': [...], 'folder': ...}: выбранные файлы и/или папку
+    целиком (кнопка «Взять всю папку»).
     """
     dlg = tk.Toplevel(root)
     dlg.title('Какие документы загрузить?')
@@ -415,18 +466,30 @@ def ask_documents(initial=None):
     dlg.transient(root)
     dlg.resizable(True, True)
 
-    out = {'picked': None}
+    out = {'files': None, 'folder': None}
     folder = {'path': Path(initial) if initial else Path.home()}
     rows = []       # (тип строки, путь): 'dir' — папка, 'file' — документ
 
     tk.Label(dlg, text='Какие документы загрузить?', font=big, bg=BG, fg=FG,
-             justify='center').pack(padx=18, pady=(14, 2))
+             justify='center').pack(padx=18, pady=(14, 4))
     tk.Label(dlg, text='Папки — двойной клик · Ctrl+A — все документы '
                        '· Ctrl/Shift+клик — по одному',
-             font=mid, bg=BG, fg=MUTED).pack(padx=18, pady=(0, 8))
+             font=small, bg=BG, fg=MUTED, justify='center').pack(padx=18, pady=(0, 8))
 
-    dirlabel = tk.Label(dlg, text='', font=mid, bg=BG, fg=SUCCESS)
-    dirlabel.pack(fill='x', padx=18)
+    # Путь к папке — видно всегда, его можно вставить и нажать Enter.
+    pathbox = tk.Frame(dlg, bg=BG)
+    pathbox.pack(fill='x', padx=18)
+    tk.Label(pathbox, text='Папка:', font=mid, bg=BG, fg=MUTED).pack(side='left')
+    path_var = tk.StringVar(value=str(folder['path']))
+    path_entry = tk.Entry(pathbox, textvariable=path_var, font=small, bg=SURFACE,
+                          fg=FG, insertbackground=FG, relief='flat',
+                          highlightthickness=1, highlightbackground=BORDER,
+                          highlightcolor=ACCENT)
+    path_entry.pack(side='left', fill='x', expand=True, padx=(8, 0), ipady=4)
+
+    dirlabel = tk.Label(dlg, text='', font=small, bg=BG, fg=SUCCESS,
+                        anchor='w', justify='left')
+    dirlabel.pack(fill='x', padx=18, pady=(6, 2))
 
     body = tk.Frame(dlg, bg=BG)
     body.pack(fill='both', expand=True, padx=18, pady=6)
@@ -442,7 +505,13 @@ def ask_documents(initial=None):
         lb.delete(0, 'end')
         rows.clear()
         dirs, files = [], []
-        for p in sorted(folder['path'].iterdir(), key=lambda p: str(p).lower()):
+        try:
+            entries = sorted(folder['path'].iterdir(), key=lambda p: str(p).lower())
+        except OSError as ex:
+            entries = []
+            dirlabel.config(text='Папку не удалось прочитать: %s' % ex,
+                            fg='#D6A298')
+        for p in entries:
             if p.name.startswith('.'):
                 continue
             if p.is_dir():
@@ -455,13 +524,22 @@ def ask_documents(initial=None):
         for f in files:
             lb.insert('end', '      ' + f.name)
             rows.append(('file', f))
-        dirlabel.config(text='Папка: ' + str(folder['path'])
-                        + ('   —  документов: ' + str(len(files)) if files
-                           else '   —  документов нет'))
+        path_var.set(str(folder['path']))
         if not rows:
-            lb.insert('end', '(папка пуста)')
+            lb.insert('end', '(в этой папке нет файлов)')
+            dirlabel.config(text='В папке нет файлов. Нажмите «Другая папка…» '
+                                 'или вставьте путь выше.', fg=MUTED)
+        else:
+            docs = sum(1 for _k, p in rows if df.is_document(p))
+            dirlabel.config(
+                text='файлов: %d, из них Сова читает: %d%s' % (
+                    len(files), docs,
+                    '   ·   папок: %d' % len(dirs) if dirs else ''),
+                fg=SUCCESS)
 
     def open_row(idx):
+        if idx < 0 or idx >= len(rows):
+            return
         kind, path = rows[idx]
         if kind == 'dir':
             folder['path'] = path
@@ -476,7 +554,7 @@ def ask_documents(initial=None):
     def prune_to_files(e=None):
         """Папки из выделения убираем: Ctrl+A и прямоугольник — только документы."""
         sel = lb.curselection()
-        files_sel = [i for i in sel if rows[i][0] == 'file']
+        files_sel = [i for i in sel if i < len(rows) and rows[i][0] == 'file']
         if len(files_sel) != len(sel):
             lb.selection_clear(0, 'end')
             for i in files_sel:
@@ -495,13 +573,39 @@ def ask_documents(initial=None):
         lb.selection_clear(0, 'end')
 
     def ok(_e=None):
-        picked = [rows[i][1] for i in lb.curselection() if rows[i][0] == 'file']
+        picked = [rows[i][1] for i in lb.curselection()
+                  if i < len(rows) and rows[i][0] == 'file']
         if not picked:
             messagebox.showwarning('Ничего не выбрано',
-                                   'Выделите хотя бы один документ (или нажмите Ctrl+A).',
+                                   'Выделите хотя бы один документ (или нажмите '
+                                   'Ctrl+A). Либо возьмите всю папку целиком.',
                                    parent=dlg)
             return
-        out['picked'] = [str(p) for p in picked]
+        out['files'] = [str(p) for p in picked]
+        if key:
+            save_last_folder(key, folder['path'])
+        dlg.destroy()
+
+    def take_folder(_e=None):
+        """Взять папку целиком: Сова прочитает все документы, которые в ней лежат.
+
+        Выбрана папка в списке — берём её; иначе берём ту папку, что показана
+        в строке пути.
+        """
+        target = None
+        for i in lb.curselection():
+            if i < len(rows) and rows[i][0] == 'dir':
+                target = rows[i][1]
+                break
+        if target is None:
+            target = folder['path']
+        if not target.is_dir():
+            messagebox.showwarning('Такой папки нет',
+                                   'Папка не найдена:\n%s' % target, parent=dlg)
+            return
+        out['folder'] = str(target)
+        if key:
+            save_last_folder(key, target)
         dlg.destroy()
 
     def cancel(_e=None):
@@ -520,6 +624,21 @@ def ask_documents(initial=None):
             folder['path'] = parent
             refill()
 
+    def go_path(_e=None):
+        """Открыть папку, введённую в строке пути."""
+        value = path_var.get().strip().strip('"')
+        if not value:
+            return 'break'
+        path = Path(value).expanduser()
+        if not path.is_dir():
+            messagebox.showwarning('Такой папки нет',
+                                   'Папка не найдена:\n%s' % value, parent=dlg)
+            return 'break'
+        folder['path'] = path
+        clear_sel()
+        refill()
+        return 'break'
+
     # Ctrl+A при любой раскладке (латинице и кириллице).
     def ctrl_key(e):
         if e.keycode in (38, 65) or e.keysym.lower() in ('a', 'cyrillic_a'):
@@ -531,6 +650,7 @@ def ask_documents(initial=None):
         lb.bind(seq, select_all)
     dlg.bind('<Escape>', cancel)
     dlg.bind('<Return>', ok)
+    path_entry.bind('<Return>', go_path)
     lb.bind('<Double-Button-1>',
             lambda e: (open_row(lb.nearest(e.y)), 'break')[1])
     # Прямоугольник мышью / обычные клики — папки из выделения убираем после отпускания кнопки
@@ -553,6 +673,9 @@ def ask_documents(initial=None):
     Button(sel, text='Снять выделение', font=mid, bg=SURFACE_HOVER, fg=FG,
               activebackground=SURFACE_HOVER, relief='flat', cursor='hand2',
               padx=12, pady=5, command=clear_sel).pack(side='left', padx=(8, 0), pady=4)
+    Button(sel, text='📂  Взять всю папку', font=mid, bg=SURFACE_HOVER, fg=FG,
+              activebackground=SURFACE_HOVER, relief='flat', cursor='hand2',
+              padx=12, pady=5, command=take_folder).pack(side='left', padx=(8, 0), pady=4)
 
     Button(dlg, text='Загрузить выбранные', font=big, bg=PRIMARY, fg='#FFFFFF',
               activebackground=PRIMARY_HOVER, relief='flat', cursor='hand2',
@@ -563,35 +686,40 @@ def ask_documents(initial=None):
 
     refill()
     dlg.update_idletasks()
-    dlg.geometry('600x520+%d+%d' % (
-        max(0, root.winfo_rootx() + (root.winfo_width() - 600) // 2),
-        max(0, root.winfo_rooty() + (root.winfo_height() - 520) // 2)))
+    dlg.geometry('720x620+%d+%d' % (
+        max(0, root.winfo_rootx() + (root.winfo_width() - 720) // 2),
+        max(0, root.winfo_rooty() + (root.winfo_height() - 620) // 2)))
     dlg.grab_set()
     dlg.focus_set()
     root.wait_window(dlg)
-    return out['picked']
+    return out
 
 
 def make_load_data(script, header, done_msg, tips=(), src_dir=None,
                    on_done=None):
     def cmd():
         # Спрашиваем, какие документы загрузить (видны все форматы, выбор нескольких).
-        # Документы выбираем начиная с папки «Загрузка».
-        initial = папка_загрузок()
+        # Открываем ту папку, откуда в прошлый раз брали документы для этого раздела.
+        initial = load_last_folder(script) or папка_загрузок()
+        choice = {'files': None, 'folder': None}
         try:
-            picked = ask_documents(initial)
+            choice = ask_documents(initial, key=script)
         except Exception as ex:  # noqa: BLE001 — своё окно не открылось → системное
             q.put('! Своё окно выбора не открылось (%s) — открываю системное.' % ex)
             picked = filedialog.askopenfilenames(
                 parent=root, initialdir=str(initial), filetypes=FILETYPES,
                 title='Какие документы загрузить?')
-        picked = [p for p in (picked or [])]
+            choice = {'files': list(picked or []), 'folder': None}
+        picked = list(choice.get('files') or [])
+        folder = choice.get('folder')
+        if folder and not picked:
+            picked = [folder]
         if not picked:
             q.put('')
             q.put('(загрузка отменена — файлы не выбраны)')
             where_hint = Path(src_dir) if src_dir else BASE
             q.put(f'Положите документы в «{where_hint.name}» рядом с приложением или выберите их в любой папке:')
-            q.put('  pdf, jpg/png, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods), txt/csv.')
+            q.put('  pdf, jpg/png/tif/bmp, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods), txt/csv.')
             refresh_status()
             return
         others = ask_extra_scripts(script) if script in EXTRA_LOADS else []
@@ -599,9 +727,14 @@ def make_load_data(script, header, done_msg, tips=(), src_dir=None,
         show_progress('Загрузка документов… (файлы обрабатываются по очереди)')
         q.put('')
         q.put(header)
-        q.put('Выбрано документов: ' + str(len(picked)) + ' — из «' + str(Path(picked[0]).parent) + '»')
-        if len(picked) > 1:
-            q.put('несколько сразу: Ctrl/Shift + клик, Ctrl+A — все файлы')
+        if folder:
+            q.put('Взята папка целиком: «%s» — Сова прочитает все документы в ней.'
+                  % folder)
+        else:
+            q.put('Выбрано документов: ' + str(len(picked))
+                  + ' — из «' + str(Path(picked[0]).parent) + '»')
+            if len(picked) > 1:
+                q.put('несколько сразу: Ctrl/Shift + клик, Ctrl+A — все файлы')
         if others:
             q.put('Эти же документы пойдут и в разделы: '
                   + ', '.join(EXTRA_LOADS[sc] for sc in others))
@@ -680,12 +813,12 @@ def make_build_docs(books, script, report_name, out_glob, header,
 # ─── Выбор входящих файлов и дополнительные разделы ───
 # фильтры выбора файлов: все поддержанные форматы документов
 FILETYPES = [('Документы (pdf, jpg, Word, Excel, txt)',
-              '*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp '
-              '*.docx *.doc *.rtf *.odt *.xlsx *.xls *.ods *.txt *.csv'),
+              '*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp '
+              '*.docx *.doc *.rtf *.odt *.xlsx *.xlsm *.xls *.ods *.txt *.csv'),
              ('PDF', '*.pdf'),
-             ('Сканы (jpg, png, tif, bmp)', '*.jpg *.jpeg *.png *.tif *.tiff *.bmp'),
+             ('Сканы и фото (jpg, png, tif, bmp)', '*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp'),
              ('Word (doc, docx, rtf, odt)', '*.docx *.doc *.rtf *.odt'),
-             ('Excel (xlsx, xls, ods)', '*.xlsx *.xls *.ods'),
+             ('Excel (xlsx, xls, ods, csv)', '*.xlsx *.xlsm *.xls *.ods *.csv'),
              ('Текст (txt, csv)', '*.txt *.csv'),
              ('Все файлы', '*')]
 
@@ -1160,11 +1293,15 @@ iss_rows = [
          'import_iss.py',
          '── ЗАГРУЗКА ДАННЫХ (СУДЕБНЫЕ ПРИКАЗЫ / РЕЕСТР) ──',
          'Данные загружены. Проверьте список заявлений в таблице, затем «Собрать документы».',
-         ('Сканы судебных приказов (pdf) — приложение распознает их и впишет '
-          'должников, суммы, госпошлину и номер дела.',
-          'Реестр исполнительных документов в ФССП (Excel) — одна строка на должника.',
-          'Шаблоны заявлений (.docx) — если хотите свои; свои уже лежат в папке '
-          '«iss-templates».',
+         ('Сканы судебных приказов (pdf) и фотографии (jpg, png, tif) — '
+          'приложение распознает их и впишет должников, суммы, госпошлину и '
+          'номер дела.',
+          'Реестр исполнительных документов в ФССП (Excel: xlsx, xls, ods, csv) — '
+          'одна строка на должника.',
+          'Шаблоны заявлений (Word: docx, doc, rtf, odt) — если хотите свои; '
+          'свои уже лежат в папке «iss-templates».',
+          'Можно выбрать папку целиком («Взять всю папку») — Сова прочитает все '
+          'документы, которые в ней лежат.',
           'Если ФИО распозналось в родительном падеже — приложение переводит его '
           'в именительный; сверьте по таблице.'),
          on_done=step_hook(iss_steps, 0)),
@@ -1189,7 +1326,7 @@ sem_rows = [
          'import_family.py',
          '── ЗАГРУЗКА ДОКУМЕНТОВ (паспорт, свидетельства) ──',
          'Данные распознаны и вписаны в анкету (только пустые ячейки). Сверьте с оригиналами документов.',
-         ('Форматы: pdf, jpg/png, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods), txt/csv.',
+         ('Форматы: pdf, jpg/png/tif/bmp, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods/csv), txt.',
           'Ожидаемые имена файлов: «паспорт истца», «свидетельство о браке», «рождение-1/2/3».',
           'Лист «Сканы» в анкете показывает, что извлечено из каждого файла.'),
          src_dir=BASE / 'scans-family',
@@ -1214,7 +1351,7 @@ potr_rows = [
          'import_consumer.py',
          '── ЗАГРУЗКА ДОКУМЕНТОВ (паспорт, претензии, чеки) ──',
          'Паспорт распознан и вписан в анкету (только пустые ячейки); тексты претензий и чеков — на листе «Сканы».',
-         ('Форматы: pdf, jpg/png, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods), txt/csv.',
+         ('Форматы: pdf, jpg/png/tif/bmp, Word (doc/docx/rtf/odt), Excel (xlsx/xls/ods/csv), txt.',
           'Ожидаемые имена файлов: «паспорт истца», «претензия…», «чек…», договор.',
           'Описательную часть иска заполняйте на листе «Проблематика»: строка = абзац.'),
          src_dir=BASE / 'scans-consumer',

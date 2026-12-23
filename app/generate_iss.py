@@ -86,7 +86,8 @@ def main(argv):
     if acc_tpl and acc_tpl.is_file():
         try:
             filled = il.build_accompanying(acc_tpl, [row for _t, row in items],
-                                           out_dir / 'Сопровод приставу.docx')
+                                           out_dir / 'Сопровод приставу.docx',
+                                           settings=settings)
             acc_path = out_dir / 'Сопровод приставу.docx'
             print('  сопровод: %d строк' % filled)
         except Exception as ex:  # noqa: BLE001

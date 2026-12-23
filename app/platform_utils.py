@@ -4,6 +4,7 @@
 Все отличия Linux/Windows собраны здесь — остальным скриптам достаточно
 импортировать этот модуль. Только стандартная библиотека (python 3.9+).
 """
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,60 @@ from pathlib import Path
 
 IS_WIN = sys.platform.startswith('win')
 BASE = Path(__file__).resolve().parent
+WINDOWS_RUNTIME = {}
+
+
+def _runtime_path(value):
+    """Путь из runtime-tools.json; относительный — от корня установки."""
+    path = Path(os.path.expandvars(value)).expanduser()
+    return path if path.is_absolute() else BASE.parent / path
+
+
+def configure_windows_tools():
+    """Подключить частные OCR/PDF/Office-компоненты, не меняя системный PATH.
+
+    Конфигурация создаётся установщиком либо входит в автономный ZIP.
+    Относительные пути позволяют переносить автономную папку куда угодно.
+    Повреждённый конфиг не должен мешать запуску программы.
+    """
+    global WINDOWS_RUNTIME
+    WINDOWS_RUNTIME = {}
+    if not IS_WIN:
+        return {}
+    path = BASE.parent / 'runtime-tools.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get('tool_dirs'), list):
+        return {}
+
+    directories = []
+    for value in data['tool_dirs']:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        directory = _runtime_path(value.strip())
+        if directory.is_dir():
+            directories.append(str(directory))
+    if directories:
+        old = os.environ.get('PATH', '').split(os.pathsep)
+        os.environ['PATH'] = os.pathsep.join(dict.fromkeys(directories + old))
+
+    model = data.get('tessdata_dir')
+    if isinstance(model, str) and model.strip():
+        directory = _runtime_path(model.strip())
+        if directory.is_dir():
+            os.environ['TESSDATA_PREFIX'] = str(directory)
+
+    office = data.get('soffice')
+    if isinstance(office, str) and office.strip():
+        executable = _runtime_path(office.strip())
+        if executable.is_file():
+            WINDOWS_RUNTIME['soffice'] = str(executable)
+    return data
+
+
+configure_windows_tools()
 
 
 def ascii_filename(name):
@@ -59,6 +114,9 @@ def soffice_cmd():
             if p:
                 return p
         return 'soffice'  # прежнее поведение: пусть ошибка будет привычной
+    configured = WINDOWS_RUNTIME.get('soffice')
+    if configured and Path(configured).is_file():
+        return configured
     for p in (r'C:\Program Files\LibreOffice\program\soffice.exe',
               r'C:\Program Files (x86)\LibreOffice\program\soffice.exe'):
         if Path(p).exists():

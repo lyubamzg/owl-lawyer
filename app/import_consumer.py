@@ -28,6 +28,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
 import platform_utils
+import doc_formats as df
 import import_family as fam   # переиспользуем OCR-движок и парсер паспорта
 
 BASE = Path(__file__).resolve().parent
@@ -231,6 +232,7 @@ def scan_files(files):
     results = {'_rows': []}
     counts = {}
     total = len(files)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     print(f'[0/{total}] начало обработки', flush=True)
     for i, f in enumerate(files, 1):
         f = Path(f)
@@ -249,8 +251,15 @@ def scan_files(files):
                     f'паспорт {p["pasport"] or "?"}; адрес: {p["addr"] or "?"}')
         elif tip == 'претензия':
             from datetime import datetime
-            ds = fam.DATE_RE.findall(text)
-            dates = [datetime.strptime(d.replace(',', '.'), '%d.%m.%Y') for d in ds]
+            # DATE_RE с двумя группами — берём саму дату (группа 0)
+            ds = [m.group(0).replace(',', '.')
+                  for m in fam.DATE_RE.finditer(text)]
+            dates = []
+            for d in ds:
+                try:
+                    dates.append(datetime.strptime(d, '%d.%m.%Y'))
+                except ValueError:
+                    pass
             info = ('текст претензии сохранён ниже. Найденные даты: '
                     + ', '.join(d.replace(',', '.') for d in ds[:8]))
             if len(dates) >= 2:
@@ -295,12 +304,9 @@ def main():
 
     SRC_DIR.mkdir(exist_ok=True)
     if args:
-        files = []
-        for a in args:
-            p = Path(a) if Path(a).exists() else BASE / a
-            files += (sorted(p.iterdir()) if p.is_dir() else [p])
-        files = [p for p in files if p.exists()
-                 and p.suffix.lower() in DOC_EXT and not p.name.startswith('~')]
+        files, skipped = df.collect(args)
+        for p, reason in skipped:
+            print('Пропущен файл «%s» — %s' % (p.name, reason))
     else:
         SRC_DIR.mkdir(exist_ok=True)
         files = sorted(p for p in SRC_DIR.iterdir()

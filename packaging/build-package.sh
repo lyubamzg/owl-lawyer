@@ -20,7 +20,7 @@ cp -f "$ROOT/README.txt" "$DEST/"
 cp -f "$ROOT/install-linux.sh" "$ROOT/install-windows.bat" "$ROOT/requirements.txt" \
       "$ROOT/verification-checklist.txt" "$ROOT/windows-downloads.txt" \
       "$ROOT/windows-installation.txt" "$DEST/"
-cp -r "$ROOT/icons" "$ROOT/templates" "$ROOT/incoming" "$DEST/"
+cp -r "$ROOT/icons" "$ROOT/templates" "$ROOT/incoming" "$ROOT/packaging" "$DEST/"
 
 # --- программа ---
 find "$ROOT/app" -maxdepth 1 -type f \
@@ -30,10 +30,12 @@ for name in input-workbook.xlsx demo-housing.xlsx \
             demo-family-questionnaire.xlsx demo-consumer-questionnaire.xlsx; do
     [ -f "$ROOT/app/$name" ] && cp -f "$ROOT/app/$name" "$DEST/app/"
 done
-cp -r "$ROOT/app/icons" "$ROOT/app/pretension-templates" "$DEST/app/" 2>/dev/null || true
+cp -r "$ROOT/app/icons" "$ROOT/app/pretension-templates" "$ROOT/app/iss-templates" "$DEST/app/" 2>/dev/null || true
 # база почтовых индексов РФ (публичные данные ОПС «Почты России»)
 mkdir -p "$DEST/app/data"
 cp -f "$ROOT/app/data/"postal_*.gz "$DEST/app/data/" 2>/dev/null || true
+# Справочник отделов ФССП (взыскатель/адресат в заявлениях).
+cp -f "$ROOT/app/data/fssp_departments.json" "$DEST/app/data/" 2>/dev/null || true
 
 # --- архив ---
 cd "$WORK"

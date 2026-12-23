@@ -23,6 +23,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import docx
+from docx.enum.text import WD_BREAK
 from docx.oxml.ns import qn
 from docx.text.run import Run
 
@@ -32,18 +33,41 @@ BOOK = 'iss-input.xlsx'
 REPORT = 'validation-report-iss.txt'
 OUT_DIR = BASE / 'output-iss'
 OCR_DIR = BASE / 'output' / 'ocr-iss'
+FSSP_DIRECTORY = BASE / 'data' / 'fssp_departments.json'
+
+# Дополнительные поля строки заявления: реквизиты взыскателя и адресат ФССП.
+# Они заполняются при разборе судебного приказа и при необходимости
+# перекрываются значениями листа «Настройки».
+EXTRA_DOC_HEADERS = [
+    'Взыскатель', 'ИНН взыскателя', 'КПП взыскателя', 'ОГРН взыскателя',
+    'Адрес взыскателя', 'Почтовый адрес взыскателя',
+    'Регистрация взыскателя', 'Банк взыскателя', 'БИК взыскателя',
+    'Р/с взыскателя', 'К/с взыскателя', 'Получатель', 'Адрес получателя',
+]
+EXTRA_DOC_KEYS = [
+    'взыскатель', 'инн_взыскателя', 'кпп_взыскателя', 'огрн_взыскателя',
+    'адрес_взыскателя', 'почтовый_адрес_взыскателя',
+    'регистрация_взыскателя', 'банк_взыскателя', 'бик_взыскателя',
+    'рс_взыскателя', 'кс_взыскателя', 'получатель', 'адрес_получателя',
+]
+BASE_DOC_HEADERS = ['№', 'Вид документа', '№ исполнительного документа',
+                    'Дата документа', 'ФИО должника', 'Адрес',
+                    'Сумма долга', 'Госпошлина', 'Период', 'Суд', 'Примечание']
+BASE_DOC_KEYS = ['№', 'вид', 'номер', 'дата', 'фио', 'адрес', 'сумма',
+                 'госпошлина', 'период', 'суд', 'примечание']
 
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
           'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
 
 # ─────────────────────────────────────────────────── разбор судебного приказа ──
-CASE_NO_RE = re.compile(r'Дело\s*№\s*([\d\-–/]+)', re.IGNORECASE)
+CASE_NO_RE = re.compile(r'(?:Дело|Производство)\s*№\s*([\d\-–/]+)',
+                        re.IGNORECASE)
 DATE_RE = re.compile(r'(\d{1,2})\s+([а-яё]+)\s+(\d{4})\s*года', re.IGNORECASE)
 GOSPOSHLINA_RE = re.compile(
-    r'госпошлины\s+в\s+размере\s+(?P<rub>[\d\s]+)\s*руб\.'
+    r'пошлин\w*\s+в\s+размере\s+(?P<rub>[\d\s]+)\s*руб\.'
     r'(?:\s*(?P<kop>[\d\s]+)\s*коп\.)?', re.IGNORECASE)
 DEBT_RE = re.compile(
-    r'задолженност[^\n]{0,140}?в\s+размере\s+(?P<rub>[\d\s]+)\s*руб\.'
+    r'задолженност[^\n]{0,500}?в\s+размере\s+(?P<rub>[\d\s]+)\s*руб\.'
     r'(?:\s*(?P<kop>[\d\s]+)\s*коп\.)?', re.IGNORECASE)
 COURT_RE = re.compile(
     r'Судебн(?:ый|ого|ым|ом)\s+участок[а]?\s*№\s*(\d+)', re.IGNORECASE)
@@ -53,13 +77,183 @@ FIO_RE = re.compile(
 # ФИО вместе с датой рождения — самый надёжный признак в приказе
 FIO_DOB_RE = re.compile(
     r'([А-ЯЁ][а-яё\-]+(?:\s+[А-ЯЁ][а-яё\-]+){1,2})\s*,'
-    r'\s*\d{1,2}\.\d{1,2}\.\d{4}\s*года\s+рождения')
+    r'\s*\d{1,2}\.\d{1,2}\.\d{4}\D{0,3}года.{0,12}?рождения')
 ADDR_RE = re.compile(
-    r'зарегистрированн(?:ых|ой|ого|ом)\s+по\s+адресу:\s*(?P<addr>[^\n]+)',
-    re.IGNORECASE)
+    r'(?:зарегистрированн\w*|проживающ\w*)\s+по\s*[-–—]?\s*адресу:\s*'
+    r'(?P<addr>[^\n]+)', re.IGNORECASE)
 ADDR_CUT_RE = re.compile(
-    r'\s*,?\s*(?:исследовав|вынесен|и\s+приложенных|руководствуясь|'
-    r'Должник\s+вправе|Указанные\s+суммы|паспорт)', re.IGNORECASE)
+    r'\s*,?\s*(?:исследовав|вынесен|вынесении|и\s+приложенных|руководствуясь|'
+    r'Должник\s+вправе|Указанные\s+суммы|паспорт|ИНН|СНИЛС|[-–—]\s*[А-ЯЁ])',
+    re.IGNORECASE)
+
+
+def extra_blank():
+    """Пустые значения дополнительных полей строки заявления."""
+    return {key: '' for key in EXTRA_DOC_KEYS}
+
+
+def _org_short_name(raw):
+    """«Общества с ограниченной ответственностью «Ромашка»» → «ООО «Ромашка»»."""
+    text = _norm_text(raw).strip(' ,;')
+    if not text:
+        return ''
+    text = re.sub(r'^(?:Взыскатель|Истец)\s*:\s*', '', text,
+                  flags=re.IGNORECASE)
+    m = re.search(r'[«"]([^»"]+)[»"]', text)
+    quoted = m.group(1).strip() if m else ''
+    low = text.lower()
+    form = ''
+    if re.search(r'\bпао\b', low) or 'публичн' in low and 'акционерн' in low:
+        form = 'ПАО'
+    elif re.search(r'\bоао\b', low) or 'открыт' in low and 'акционерн' in low:
+        form = 'ОАО'
+    elif re.search(r'\bзао\b', low) or 'закрыт' in low and 'акционерн' in low:
+        form = 'ЗАО'
+    elif re.search(r'\bао\b', low) or 'акционерн' in low:
+        form = 'АО'
+    elif re.search(r'\bооо\b', low) or (
+            'обществ' in low and ('огранич' in low or 'отранич' in low)):
+        form = 'ООО'
+    elif re.search(r'\bмуп\b', low) or 'муниципальн' in low and 'унитарн' in low:
+        form = 'МУП'
+    elif re.search(r'\bгуп\b', low) or 'государственн' in low and 'унитарн' in low:
+        form = 'ГУП'
+    elif re.search(r'\bгку\b', low) or 'государственн' in low and 'казенн' in low:
+        form = 'ГКУ'
+    elif re.search(r'\bано\b', low) or 'автономн' in low and 'некоммерческ' in low:
+        form = 'АНО'
+    elif re.search(r'\bип\b', low) or 'индивидуальн' in low and 'предпринимател' in low:
+        form = 'ИП'
+    if quoted:
+        if form == 'ИП':
+            return 'ИП %s' % quoted
+        if form:
+            return '%s «%s»' % (form, quoted)
+        return text
+    return text
+
+
+def parse_claimant(text):
+    """Реквизиты взыскателя из текста судебного приказа.
+
+    Возвращает словарь с ключами EXTRA_DOC_KEYS (взыскатель, ИНН/КПП/ОГРН,
+    адреса, регистрация, банковские реквизиты). Незаполненные поля — пустые.
+    """
+    out = extra_blank()
+    flat = _norm_text(text)
+
+    m = re.search(
+        r'заявление\s+взыскателя\s*[:：—–-]\s*(.+?)(?=,\s*(?:место\s+нахождения|'
+        r'расположенн\w*|зарегистрированн\w*|ИНН|ОГРН|КПП|к\s+должник\w*|'
+        r'о\s+вынесении)|$)', flat, re.IGNORECASE)
+    if not m:
+        # запасной вариант: «взыскатель — …» в тексте решения
+        m = re.search(r'взыскател\w*\s*[:：—–-]\s*([^,;]+)', flat,
+                      re.IGNORECASE)
+    if m:
+        out['взыскатель'] = _org_short_name(m.group(1))
+
+    m = re.search(
+        r'место\s+нахождения\s*:\s*(.+?)(?=,\s*(?:адрес\s+для\s+корреспонденции|'
+        r'ИНН|КПП|ОГРН|дата\s+государственной\s+регистрации)|$)',
+        flat, re.IGNORECASE)
+    if not m:
+        m = re.search(
+            r'расположенн\w*\s+по\s+адресу\s*:\s*(.+?)(?=,\s*(?:ИНН|ОГРН|'
+            r'КПП|с\s+должник\w*)|$)', flat, re.IGNORECASE)
+    if m:
+        out['адрес_взыскателя'] = m.group(1).strip(' ,.')
+
+    m = re.search(
+        r'адрес\s+для\s+корреспонденции\s*:\s*(.+?)(?=,\s*(?:ИНН|КПП|ОГРН|'
+        r'дата\s+государственной\s+регистрации)|$)', flat, re.IGNORECASE)
+    if m:
+        out['почтовый_адрес_взыскателя'] = m.group(1).strip(' ,.')
+    elif out['адрес_взыскателя']:
+        out['почтовый_адрес_взыскателя'] = out['адрес_взыскателя']
+
+    m = re.search(r'ИНН\s*[:№]?\s*(\d{10,12})', flat, re.IGNORECASE)
+    if m:
+        out['инн_взыскателя'] = m.group(1)
+    m = re.search(r'К[ИП][ПИ]\s*[:№]?\s*(\d{9})', flat, re.IGNORECASE)
+    if m:
+        out['кпп_взыскателя'] = m.group(1)
+    m = re.search(r'ОГРН\s*[:№]?\s*(\d{13})', flat, re.IGNORECASE)
+    if m:
+        out['огрн_взыскателя'] = m.group(1)
+    m = re.search(
+        r'дата\s+государственной\s+регистрации\s+'
+        r'(\d{1,2}\.\d{1,2}\.\d{4})', flat, re.IGNORECASE)
+    if m:
+        out['регистрация_взыскателя'] = m.group(1)
+
+    m = re.search(r'БИК\s*[:№]?\s*(\d{9})', flat, re.IGNORECASE)
+    if m:
+        out['бик_взыскателя'] = m.group(1)
+    m = re.search(r'р\s*/\s*с\s*[:№]?\s*(\d{20})', flat, re.IGNORECASE)
+    if m:
+        out['рс_взыскателя'] = m.group(1)
+    m = re.search(r'к\s*/\s*с\s*[:№]?\s*(\d{20})', flat, re.IGNORECASE)
+    if m:
+        out['кс_взыскателя'] = m.group(1)
+    m = re.search(
+        r'БИК\s*[:№]?\s*\d{9}\s+(.+?)\s+р\s*/\s*с\s*[:№]?\s*\d{20}',
+        flat, re.IGNORECASE)
+    if m:
+        out['банк_взыскателя'] = m.group(1).strip(' ,.')
+
+    for key in ('адрес_взыскателя', 'почтовый_адрес_взыскателя'):
+        value = out.get(key, '')
+        if value:
+            value = value.replace('°', '').replace('г.Госно', 'г.Тосно')
+            out[key] = _norm_text(value).strip(' ,.')
+    return out
+
+
+def load_fssp_directory():
+    """Справочник отделов ФССП (data/fssp_departments.json)."""
+    import json
+    try:
+        data = json.loads(FSSP_DIRECTORY.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    return data.get('departments') or []
+
+
+def detect_fssp(court, address=''):
+    """По названию суда и адресу должника определить отдел ФССП.
+
+    Возвращает {'получатель': ..., 'адрес_получателя': ...}; если отдел
+    не найден в справочнике — пустые строки.
+    """
+    court_low = _norm_text(court).lower()
+    addr_low = _norm_text(address).lower()
+    best = None
+    best_score = 0
+    for dep in load_fssp_directory():
+        score = 0
+        for alias in dep.get('aliases') or []:
+            alias_low = str(alias).lower()
+            if not alias_low:
+                continue
+            if alias_low in court_low:
+                score = max(score, 3)
+            if alias_low in addr_low:
+                score = max(score, 2)
+        region = str(dep.get('region') or '').lower()
+        if region and (region in court_low or region in addr_low):
+            score += 1
+        if score > best_score:
+            best = dep
+            best_score = score
+    if not best:
+        return {'получатель': '', 'адрес_получателя': ''}
+    return {
+        'получатель': str(best.get('name') or '').strip(),
+        'адрес_получателя': str(best.get('address') or '').strip(),
+        'телефон_получателя': str(best.get('phone') or '').strip(),
+        'email_получателя': str(best.get('email') or '').strip(),
+    }
 
 
 def _num(value):
@@ -160,46 +354,162 @@ MALE_PATRONYMIC_RE = re.compile(
     re.IGNORECASE)
 
 
-def fio_to_nominative(fio):
-    """«Фамилиной Имени Отчеством» → «Фамилия Имя Отчество».
+def _gender_of(surname, name, patronymic):
+    p = patronymic.lower()
+    if p.endswith(('ович', 'евич', 'ич', 'овича', 'евича', 'ича',
+                   'овичу', 'евичу', 'ичу')):
+        return 'm'
+    if p.endswith(('овна', 'евна', 'ична', 'инична', 'овны', 'евны',
+                   'ичны', 'иничны', 'овне', 'евне', 'ичне', 'иничне')):
+        return 'f'
+    s = surname.lower()
+    if s.endswith(('овой', 'евой', 'ёвой', 'иной', 'ской', 'цкой')):
+        return 'f'
+    return ''
 
-    В судебном приказе ФИО стоит в родительном падеже («с должников — …»),
-    а в заявлении нужно именительный. Пол определяется по отчеству —
-    и по именительному, и по родительному окончанию.
-    Если пол не определяется — фамилия и имя оставляем как есть.
+
+def _male_name(name):
+    special = {
+        'павла': 'Павел', 'павлу': 'Павел', 'петра': 'Петр', 'петру': 'Петр',
+        'никиты': 'Никита', 'никиту': 'Никита', 'никите': 'Никита',
+        'кузьмы': 'Кузьма', 'кузьме': 'Кузьма', 'фомы': 'Фома',
+        'ильи': 'Илья', 'илье': 'Илья', 'даниила': 'Даниил',
+    }
+    low = name.lower()
+    if low in special:
+        return special[low]
+    if low.endswith('ея'):
+        return name[:-2] + 'ей'
+    if low.endswith('ия'):
+        return name[:-2] + 'ий'
+    if low.endswith('ая'):
+        return name[:-2] + 'ай'
+    if low.endswith('рю'):
+        return name[:-2] + 'рь'
+    if low.endswith('ю'):
+        return name[:-1] + 'й'
+    if low.endswith('е'):
+        return name[:-1] + 'а'
+    if low.endswith('ы'):
+        return name[:-1] + 'а'
+    if low.endswith('я'):
+        return name[:-1] + 'ь'
+    if low.endswith('а') and len(name) > 2:
+        return name[:-1]
+    if low.endswith('у') and len(name) > 2:
+        return name[:-1]
+    return name
+
+
+def _female_name(name):
+    special = {
+        'любови': 'Любовь', 'ольги': 'Ольга', 'натальи': 'Наталья',
+        'софьи': 'Софья', 'марии': 'Мария', 'анастасии': 'Анастасия',
+        'юлии': 'Юлия', 'виктории': 'Виктория', 'евгении': 'Евгения',
+        'люси': 'Люся', 'люсе': 'Люся', 'блене': 'Елена',
+        'алиие': 'Алина', 'алииа': 'Алина', 'диме': 'Дина',
+    }
+    low = name.lower()
+    if low in special:
+        return special[low]
+    if low.endswith('ии'):
+        return name[:-2] + 'ия'
+    if low.endswith('ье'):
+        return name[:-2] + 'ья'
+    if low.endswith('льи'):
+        return name[:-3] + 'лья'
+    if low.endswith('е'):
+        return name[:-1] + 'а'
+    if low.endswith('ы'):
+        return name[:-1] + 'а'
+    if low.endswith('и'):
+        return name[:-1] + 'а'
+    return name
+
+
+def _male_surname(s):
+    low = s.lower()
+    if low.endswith('юка'):
+        # фамилии на «-юк» склоняются: «…юка» → «…юк».
+        # Остальные на «-ка/‑га/‑ха» не склоняем («Жука», «Лука»).
+        return s[:-1]
+    if low.endswith(('ова', 'ева', 'ёва', 'ина', 'ына')):
+        return s[:-1]
+    if low.endswith(('ову', 'еву', 'ёву', 'ину', 'ыну')):
+        return s[:-1]
+    if low.endswith(('ого', 'ому')):
+        stem = s[:-3]
+        return stem + ('ий' if stem.lower().endswith(('ск', 'цк')) else 'ой')
+    if low.endswith(('его', 'ему')):
+        return s[:-3] + 'ий'
+    if low.endswith('а') and len(s) > 3 and not low.endswith(
+            ('ка', 'га', 'ха', 'ша', 'ща', 'ча', 'жа', 'ца')):
+        return s[:-1]
+    if low.endswith('у') and len(s) > 3:
+        return s[:-1]
+    return s
+
+
+def _female_surname(s):
+    low = s.lower()
+    for end, repl in (
+        ('овой', 'ова'), ('евой', 'ева'), ('ёвой', 'ёва'),
+        ('иной', 'ина'), ('ыной', 'ына'),
+        ('ской', 'ская'), ('цкой', 'цкая'), ('кой', 'кая'),
+    ):
+        if low.endswith(end):
+            return s[:-len(end)] + repl
+    if low.endswith('ой'):
+        return s[:-2] + 'ая'
+    if low.endswith('овы'):
+        return s[:-1]
+    if low.endswith('евы'):
+        return s[:-1]
+    return s
+
+
+def fio_to_nominative(fio):
+    """ФИО из приказа (родительный/дательный падеж) → именительный.
+
+    Пол определяется по отчеству; для типовых русских окончаний фамилия,
+    имя и отчество приводятся к именительному падежу. Если пол определить
+    не удалось, строка возвращается без изменений.
     """
     parts = str(fio or '').split()
     if len(parts) < 2:
         return fio
     surname, name = parts[0], parts[1]
     patronymic = parts[2] if len(parts) > 2 else ''
-
-    female = bool(patronymic and FEMALE_PATRONYMIC_RE.search(patronymic))
-    male = bool(patronymic and MALE_PATRONYMIC_RE.search(patronymic))
-
-    if female:
-        low = surname.lower()
-        if low.endswith('ой') and len(surname) > 3:
-            surname = surname[:-2] + 'а'
-        elif low.endswith('ей') and len(surname) > 3:
-            surname = surname[:-2] + 'я'
-        if name.lower().endswith('ы'):
-            name = name[:-1] + 'а'
-        if patronymic.lower().endswith('вны'):
-            patronymic = patronymic[:-1] + 'а'
-        elif patronymic.lower().endswith('евны'):
-            patronymic = patronymic[:-1] + 'а'
-        elif patronymic.lower().endswith('ичны'):
-            patronymic = patronymic[:-1] + 'а'
-        elif patronymic.lower().endswith('иничны'):
-            patronymic = patronymic[:-1] + 'а'
-    elif male:
-        if name.lower().endswith('а') and len(name) > 2:
-            name = name[:-1]
-        if patronymic.lower().endswith('а') and len(patronymic) > 3:
-            patronymic = patronymic[:-1]
-
-    return ' '.join([surname, name] + ([patronymic] if patronymic else []))
+    gender = _gender_of(surname, name, patronymic)
+    if gender == 'm':
+        p = patronymic
+        pl = p.lower()
+        if pl.endswith(('овича', 'евича', 'ича')):
+            p = p[:-1]
+        elif pl.endswith(('овичу', 'евичу', 'ичу')):
+            p = p[:-1]
+        result = ' '.join(x for x in [
+            _male_surname(surname), _male_name(name), p] if x)
+    elif gender == 'f':
+        p = patronymic
+        pl = p.lower()
+        if pl.endswith('овны'):
+            p = p[:-4] + 'овна'
+        elif pl.endswith('евны'):
+            p = p[:-4] + 'евна'
+        elif pl.endswith('ичны'):
+            p = p[:-4] + 'ична'
+        elif pl.endswith('овне'):
+            p = p[:-4] + 'овна'
+        elif pl.endswith('евне'):
+            p = p[:-4] + 'евна'
+        elif pl.endswith('ичне'):
+            p = p[:-4] + 'ична'
+        result = ' '.join(x for x in [
+            _female_surname(surname), _female_name(name), p] if x)
+    else:
+        return fio
+    return result
 
 
 def _norm_text(text):
@@ -214,6 +524,7 @@ def parse_order(text):
     out = {'номер_дела': '', 'дата': '', 'суд': '', 'номер_участка': '',
            'фио': '', 'адрес': '', 'сумма': '', 'госпошлина': '',
            'период': '', 'должников': []}
+    out.update(extra_blank())
     flat = _norm_text(text)
 
     m = CASE_NO_RE.search(text)
@@ -256,12 +567,15 @@ def parse_order(text):
     m = ADDR_RE.search(flat)
     if m:
         addr = ADDR_CUT_RE.split(m.group('addr'))[0]
-        out['адрес'] = addr.strip(' ,.')
+        addr = addr.strip(' ,.')
+        addr = re.sub(r'[\s,;о©]+$', '', addr)
+        out['адрес'] = addr
 
     # должники — между «с должник(ов)» и «зарегистрированн»
     block = ''
-    mb = re.search(r'с\s+должник\w*\s*[—:-]?\s*(?P<body>.+?)'
-                   r'(?=зарегистрированн)', flat, re.IGNORECASE)
+    mb = re.search(r'(?:с|к)\s+должник\w*\s*[—:-]?\s*(?P<body>.+?)'
+                   r'(?=о\s+вынесении|исследовав|РЕШИЛ|Должник\s+вправе|$)',
+                   flat, re.IGNORECASE)
     if mb:
         block = mb.group('body')
     names = []
@@ -287,18 +601,33 @@ def parse_order(text):
     out['должников'] = names
     if names:
         out['фио'] = ', '.join(names)
+
+    # Взыскатель — из шапки приказа; адресат — отдел ФССП по суду/адресу.
+    out.update(parse_claimant(text))
+    out.update(detect_fssp(out.get('суд', ''), out.get('адрес', '')))
     return out
 
 
-def ocr_pdf(path, cache_dir=None):
-    """PDF со сканами → текст каждой страницы.
+def ocr_scan(path, cache_dir=None):
+    """Скан или фотография → текст каждой страницы.
 
-    Страницы кэшируются: повторный импорт не гоняет OCR заново.
+    PDF распознаётся постранично, картинка — как одна страница. Результат
+    кэшируется: повторный импорт не гоняет OCR заново.
     """
     import platform_utils
     cache_dir = Path(cache_dir or OCR_DIR)
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = Path(path)
+    if path.suffix.lower() != '.pdf':
+        import doc_formats
+        cache = cache_dir / (platform_utils.ascii_filename(path.stem) + '.txt')
+        if cache.exists() and cache.stat().st_size > 0:
+            raw = cache.read_text(encoding='utf-8', errors='replace')
+        else:
+            pages = doc_formats.ocr_pages(path, cache_dir, psm='6')
+            raw = '\n\n=== страница ===\n\n'.join(pages)
+            cache.write_text(raw, encoding='utf-8')
+        return split_pages(raw)
     stem = platform_utils.ascii_filename(path.stem)
     cache = cache_dir / (stem + '.txt')
     if cache.exists() and cache.stat().st_size > 0:
@@ -416,14 +745,42 @@ def _cut(run, lo, hi):
     run.text = text[:lo] + text[min(hi, len(text)):]
 
 
+def move_leading_comma(paras, pi):
+    """Перенести запятую из начала следующего абзаца в конец текущего.
+
+    В шаблоне заявления ФИО стоит в конце абзаца, а запятая перед словом
+    «зарегистрирован(а)» — в начале следующего. После подстановки ФИО
+    запятая оказывается одна на строке — переносим её к ФИО.
+    """
+    if pi + 1 >= len(paras):
+        return
+    cur, nxt = paras[pi], paras[pi + 1]
+    text, _ = par_map(nxt)
+    if not text.startswith(','):
+        return
+    for r, s, e in _run_map(nxt):
+        if _has_text(r) and r.text.startswith(','):
+            r.text = r.text[1:]
+            break
+    else:
+        return
+    runs = [r for r in _all_runs(cur) if _has_text(r)]
+    if runs:
+        runs[-1].text = runs[-1].text + ','
+
+
 def apply_value(par, start, end, value):
     """Поставить значение в место [start:end) абзаца (границы в par_map).
 
     Если в месте есть текст (заполненный образец) — заменяем его,
-    сохраняя оформление. Если места нет (пустой шаблон) — пишем в
-    пустые run'ы: оформление места сохраняется.
+    сохраняя оформление. Если места нет (пустой шаблон) — вписываем
+    значение в эту точку: пустой run' рядом становится местом для
+    значения, иначе вставляем текст в соседний run.
     """
     _text, positions = par_map(par)
+    if start >= end:
+        # пустое место — вписываем значение прямо сюда
+        return insert_at(par, start, value)
     selection = positions[start:end]
     if not selection:
         return False
@@ -466,10 +823,25 @@ def replace_span(par, start, end, new_text):
 
 
 def insert_at(par, pos, text):
-    """Вставить текст в позицию pos текста абзаца."""
-    for r, s, e in _run_map(par):
-        if s <= pos <= e and _has_text(r):
-            r.text = r.text[:pos - s] + text + r.text[pos - s:]
+    """Вставить текст в позицию pos синтетического текста абзаца.
+
+    Позиции считаются так же, как в par_map: пустой run занимает один
+    символ-заглушку. Иначе значение встанет не туда. Если в этой точке
+    оказался пустой run' — это готовое место для значения: заполняем его,
+    оформление сохраняется.
+    """
+    _text, positions = par_map(par)
+    for index, (run, off, empty) in enumerate(positions):
+        if index < pos:
+            continue
+        if empty:
+            run.text = text
+            return True
+        run.text = run.text[:off] + text + run.text[off:]
+        return True
+    for run, _off, empty in reversed(positions):
+        if not empty:
+            run.text = run.text + text
             return True
     par.add_run(text)
     return False
@@ -647,7 +1019,12 @@ def analyze(doc):
                 mark = 'в отношении должника:'
                 p = prev.find(mark)
                 if p != -1:
-                    slots['фио'] = (i - 1, p + len(mark), p + len(mark))
+                    # ФИО вписывается после «должника: » — вместе с пробелом,
+                    # иначе в документе получится «должника:Иванов».
+                    at = p + len(mark)
+                    while at < len(prev) and prev[at] == ' ':
+                        at += 1
+                    slots['фио'] = (i - 1, at, at)
                 else:
                     slots['фио'] = (i, 0, 0)
             else:
@@ -709,14 +1086,17 @@ def extract_requisites(doc):
                 out['инн'] = parts[1].strip()
         elif t.strip().startswith('КПП'):
             out['кпп'] = t.split('КПП', 1)[1].strip()
-        elif 'ОГРН' in t:
-            m = re.search(r'ОГРН[:\s]*([\d]+)', t)
-            if m:
-                out['огрн'] = m.group(1)
         elif 'Взыскатель:' in t:
             m = re.search(r'Взыскатель:\s*([^,;]+)', t)
             if m:
                 out['взыскатель'] = m.group(1).strip()
+            m = re.search(r'ОГРН[:\s]*([\d]+)', t)
+            if m:
+                out['огрн'] = m.group(1)
+        elif 'ОГРН' in t:
+            m = re.search(r'ОГРН[:\s]*([\d]+)', t)
+            if m:
+                out['огрн'] = m.group(1)
         elif t.strip().startswith('Зарегистрировано:'):
             out['регистрация'] = t.split('Зарегистрировано:', 1)[1].strip(' ;')
     for i, par in enumerate(paras):
@@ -742,6 +1122,7 @@ DEFAULT_SETTINGS = [
     ('телефон', ''),
     ('факс', ''),
     ('email', ''),
+    ('банк', ''),
     ('р_с', ''),
     ('к_с', ''),
     ('БИК', ''),
@@ -749,13 +1130,15 @@ DEFAULT_SETTINGS = [
     ('КПП', ''),
     ('ОГРН', ''),
     ('регистрация', ''),
+    ('получатель', ''),
+    ('адрес_получателя', ''),
+    ('телефон_получателя', ''),
+    ('email_получателя', ''),
     ('дата_заявления', ''),
     ('номер_заявления', ''),
 ]
 
-DOC_HEADERS = ['№', 'Вид документа', '№ исполнительного документа',
-               'Дата документа', 'ФИО должника', 'Адрес',
-               'Сумма долга', 'Госпошлина', 'Период', 'Суд', 'Примечание']
+DOC_HEADERS = BASE_DOC_HEADERS + EXTRA_DOC_HEADERS
 
 
 def sheet_settings(ws):
@@ -770,19 +1153,38 @@ def sheet_settings(ws):
     return out
 
 
+def ensure_doc_headers(ws):
+    """Добавить в лист «Заявления» новые столбцы, если их ещё нет."""
+    headers = {str(cell.value).strip(): cell.column
+               for cell in ws[1] if cell.value is not None}
+    for i, name in enumerate(DOC_HEADERS, 1):
+        if name not in headers:
+            ws.cell(row=1, column=i, value=name)
+            headers[name] = i
+    return headers
+
+
 def sheet_docs(ws):
-    """Строки листа «Документы» → список словарей."""
+    """Строки листа «Заявления» → список словарей.
+
+    Столбцы читаются по заголовкам, поэтому старые книги с 11 столбцами
+    и новые — с реквизитами взыскателя и ФССП — читаются одинаково.
+    """
+    headers = [str(c.value or '').strip() for c in ws[1]]
+    index = {h: i for i, h in enumerate(headers) if h}
     out = []
     for row in ws.iter_rows(min_row=2, values_only=True):
         if not row or all(v is None or str(v).strip() == '' for v in row):
             continue
-        vals = list(row) + [None] * (len(DOC_HEADERS) - len(row))
-        out.append({
-            '№': vals[0], 'вид': vals[1], 'номер': vals[2], 'дата': vals[3],
-            'фио': vals[4], 'адрес': vals[5], 'сумма': vals[6],
-            'госпошлина': vals[7], 'период': vals[8], 'суд': vals[9],
-            'примечание': vals[10],
-        })
+        vals = list(row)
+        rec = {}
+        for header, key in zip(BASE_DOC_HEADERS, BASE_DOC_KEYS):
+            i = index.get(header)
+            rec[key] = vals[i] if i is not None and i < len(vals) else None
+        for header, key in zip(EXTRA_DOC_HEADERS, EXTRA_DOC_KEYS):
+            i = index.get(header)
+            rec[key] = vals[i] if i is not None and i < len(vals) else None
+        out.append(rec)
     return out
 
 
@@ -854,7 +1256,291 @@ def _values_for_row(d, settings):
     claim_no = str(settings.get('номер_заявления') or '').strip()
     if claim_no:
         values['номер_заявления'] = '№ %s' % claim_no
+    for key in EXTRA_DOC_KEYS:
+        val = d.get(key)
+        if val not in ('', None):
+            values[key] = val
     return values
+
+
+# ──────────────────────────────────────── шапка заявления ──
+def _first_nonempty(*values):
+    for value in values:
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ''
+
+
+def _set_par_text(par, new_text):
+    """Заменить текст абзаца, сохранив оформление исходных run'ов."""
+    old = par.text
+    if old == new_text:
+        return
+    if not old:
+        par.add_run(new_text)
+    else:
+        replace_span(par, 0, len(old), new_text)
+
+
+def _replace_all_in_pars(pars, old, new):
+    if not old or not new or old == new:
+        return
+    for par in pars:
+        for _ in range(30):
+            pos = par.text.find(old)
+            if pos == -1:
+                break
+            replace_span(par, pos, pos + len(old), new)
+
+
+def _clear_continuation(pars, index):
+    """Очистить строку-продолжение реквизита, если она есть."""
+    if index + 1 >= len(pars):
+        return
+    nxt = pars[index + 1]
+    text = nxt.text.strip()
+    if not text:
+        return
+    if re.match(r'^(?:Адрес|Тел\.|факс|Электронный|Р/с|К/с|БИК|КПП|'
+                r'АО\s|ПАО\s|ОАО\s|ЗАО\s|От\s|На\s+№|ЗАЯВЛЕНИЕ)', text):
+        return
+    _set_par_text(nxt, '')
+
+
+def org_name_parts(short):
+    """Короткое наименование → (полная форма, имя в кавычках, короткое)."""
+    short = _norm_text(short).strip()
+    if not short:
+        return '', '', ''
+    forms = {
+        'ООО': 'ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ',
+        'АО': 'АКЦИОНЕРНОЕ ОБЩЕСТВО',
+        'ПАО': 'ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО',
+        'ЗАО': 'ЗАКРЫТОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО',
+        'ОАО': 'ОТКРЫТОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО',
+        'МУП': 'МУНИЦИПАЛЬНОЕ УНИТАРНОЕ ПРЕДПРИЯТИЕ',
+        'ГУП': 'ГОСУДАРСТВЕННОЕ УНИТАРНОЕ ПРЕДПРИЯТИЕ',
+        'ГКУ': 'ГОСУДАРСТВЕННОЕ КАЗЕННОЕ УЧРЕЖДЕНИЕ',
+        'АНО': 'АВТОНОМНАЯ НЕКОММЕРЧЕСКАЯ ОРГАНИЗАЦИЯ',
+        'НКО': 'НЕКОММЕРЧЕСКАЯ ОРГАНИЗАЦИЯ',
+        'ИП': 'ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ',
+    }
+    m = re.match(r'^(ООО|ПАО|ОАО|ЗАО|АО|МУП|ГУП|ГКУ|АНО|НКО|ИП)\b\s*(.*)$',
+                 short, re.IGNORECASE)
+    form = ''
+    rest = short
+    if m:
+        form = m.group(1).upper()
+        rest = m.group(2).strip()
+    else:
+        low = short.lower()
+        for key, title in (
+            ('ООО', 'общество с ограниченной ответственностью'),
+            ('ПАО', 'публичное акционерное общество'),
+            ('ОАО', 'открытое акционерное общество'),
+            ('ЗАО', 'закрытое акционерное общество'),
+            ('АО', 'акционерное общество'),
+            ('МУП', 'муниципальное унитарное предприятие'),
+            ('ГУП', 'государственное унитарное предприятие'),
+            ('ГКУ', 'государственное казенное учреждение'),
+            ('ИП', 'индивидуальный предприниматель'),
+        ):
+            if low.startswith(title):
+                form = key
+                rest = short[len(title):].strip()
+                break
+    if form:
+        if form == 'ИП':
+            return forms[form], rest.upper(), 'ИП %s' % rest
+        if rest and not rest.startswith(('«', '"')):
+            rest = '«%s»' % rest.strip('»"')
+        return forms[form], rest.upper(), '%s %s' % (form, rest)
+    return '', short.upper(), short
+
+
+def apply_iss_header(pars, row, settings, template_requisites=None):
+    """Заполнить шапку заявления: адресат ФССП и реквизиты взыскателя.
+
+    Значения листа «Настройки» имеют приоритет (это ручная правка юриста);
+    если они пустые — берутся данные, распознанные из судебного приказа.
+    """
+    d = {str(k).strip().lower(): v for k, v in (row or {}).items()}
+    s = {str(k).strip().lower(): v for k, v in (settings or {}).items()}
+    tpl = {str(k).strip().lower(): v for k, v in (template_requisites or {}).items()}
+
+    # ── адресат: отдел ФССП ──
+    recipient = _first_nonempty(s.get('получатель'), d.get('получатель'))
+    recipient_addr = _first_nonempty(s.get('адрес_получателя'),
+                                     d.get('адрес_получателя'))
+    if not recipient:
+        found = detect_fssp(d.get('суд', ''), d.get('адрес', ''))
+        recipient = found.get('получатель', '')
+        recipient_addr = recipient_addr or found.get('адрес_получателя', '')
+    if recipient:
+        title = recipient if recipient.lower().startswith('в ') else 'В ' + recipient
+        if pars:
+            _set_par_text(pars[0], title)
+        if len(pars) > 1:
+            _set_par_text(pars[1], recipient_addr)
+
+    # ── взыскатель ──
+    short = _first_nonempty(s.get('взыскатель'), d.get('взыскатель'),
+                            tpl.get('взыскатель'))
+    form, name_line, short_clean = org_name_parts(short)
+    template_short = _first_nonempty(tpl.get('взыскатель'))
+    norm_short = re.sub(r'[\s«»"]+', '', short_clean.lower())
+    norm_tpl = re.sub(r'[\s«»"]+', '', template_short.lower())
+    # Если взыскатель другой, не оставляем в документе чужие реквизиты
+    # из шаблона (банк, телефоны, регистрацию).
+    same_claimant = not norm_short or not norm_tpl or norm_short == norm_tpl
+    n1 = _first_nonempty(s.get('наименование_1'), form)
+    n2 = _first_nonempty(s.get('наименование_2'), name_line)
+    if n1 or n2:
+        for i, par in enumerate(pars[:25]):
+            text = par.text.strip()
+            if re.match(r'^(?:ОБЩЕСТВО|АКЦИОНЕРНОЕ|ПУБЛИЧНОЕ|ИНДИВИДУАЛЬНЫЙ|'
+                        r'МУНИЦИПАЛЬНОЕ|ГОСУДАРСТВЕННОЕ|АВТОНОМНАЯ)', text):
+                if n1:
+                    _set_par_text(par, n1)
+                if n2 and i + 1 < len(pars):
+                    _set_par_text(pars[i + 1], n2)
+                break
+
+    legal = _first_nonempty(s.get('юридический_адрес'),
+                            d.get('адрес_взыскателя'))
+    postal = _first_nonempty(s.get('почтовый_адрес'),
+                             d.get('почтовый_адрес_взыскателя'))
+    phone = _first_nonempty(s.get('телефон'))
+    fax = _first_nonempty(s.get('факс'))
+    email = _first_nonempty(s.get('email'))
+    for i, par in enumerate(pars):
+        text = par.text
+        if 'Адрес юридический:' in text:
+            if legal:
+                _set_par_text(par, 'Адрес юридический: ' + legal)
+                _clear_continuation(pars, i)
+            elif not same_claimant:
+                _set_par_text(par, 'Адрес юридический:')
+                _clear_continuation(pars, i)
+        elif 'Адрес почтовый:' in text:
+            if postal:
+                _set_par_text(par, 'Адрес почтовый: ' + postal)
+                _clear_continuation(pars, i)
+            elif not same_claimant:
+                _set_par_text(par, 'Адрес почтовый:')
+                _clear_continuation(pars, i)
+        elif text.strip().startswith('Тел.'):
+            if phone:
+                _set_par_text(par, 'Тел. ' + phone)
+            elif not same_claimant:
+                _set_par_text(par, 'Тел.')
+        elif text.strip().startswith('факс'):
+            if fax:
+                _set_par_text(par, 'факс ' + fax)
+            elif not same_claimant:
+                _set_par_text(par, 'факс')
+        elif 'Электронный адрес' in text:
+            if email:
+                _set_par_text(par, 'Электронный адрес: ' + email)
+            elif not same_claimant:
+                _set_par_text(par, 'Электронный адрес:')
+
+    inn = _first_nonempty(s.get('инн'), d.get('инн_взыскателя'))
+    kpp = _first_nonempty(s.get('кпп'), d.get('кпп_взыскателя'))
+    ogrn = _first_nonempty(s.get('огрн'), d.get('огрн_взыскателя'))
+    registration = _first_nonempty(s.get('регистрация'),
+                                   d.get('регистрация_взыскателя'))
+    bank = _first_nonempty(s.get('банк'), d.get('банк_взыскателя'))
+    bik = _first_nonempty(s.get('бик'), d.get('бик_взыскателя'))
+    rs = _first_nonempty(s.get('р_с'), d.get('рс_взыскателя'))
+    ks = _first_nonempty(s.get('к_с'), d.get('кс_взыскателя'))
+
+    for i, par in enumerate(pars):
+        text = par.text
+        stripped = text.strip()
+        if i < 20 and re.match(r'^(?:АО|ПАО|ОАО|ЗАО)\s', stripped):
+            if bank:
+                _set_par_text(par, bank)
+                _clear_continuation(pars, i)
+            elif not same_claimant:
+                _set_par_text(par, '')
+                _clear_continuation(pars, i)
+        elif re.match(r'^Р/с\s', stripped):
+            if rs:
+                _set_par_text(par, 'Р/с ' + rs)
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif re.match(r'^К/с\s', stripped):
+            if ks:
+                _set_par_text(par, 'К/с ' + ks)
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif stripped.startswith('БИК') and i < 20:
+            old_bik = re.search(r'БИК\s*[:№]?\s*(\d+)', stripped)
+            new_bik = bik or (old_bik.group(1) if old_bik else '')
+            if new_bik or inn:
+                new_text = 'БИК ' + new_bik
+                if inn:
+                    new_text += ' ИНН ' + inn
+                _set_par_text(par, new_text)
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif stripped.startswith('КПП') and i < 20:
+            if kpp:
+                _set_par_text(par, 'КПП ' + kpp)
+            elif not same_claimant:
+                _set_par_text(par, '')
+
+    for par in pars:
+        text = par.text
+        if text.startswith('Взыскатель:'):
+            parts = ['Взыскатель: ' + (short_clean or short)]
+            if ogrn:
+                parts.append('ОГРН: ' + ogrn)
+            if inn:
+                parts.append('ИНН: ' + inn)
+            if kpp:
+                parts.append('КПП: ' + kpp)
+            _set_par_text(par, ', '.join(parts) + ',')
+        elif text.startswith('Зарегистрировано:'):
+            if registration:
+                if re.fullmatch(r'\d{1,2}\.\d{1,2}\.\d{4}', registration):
+                    _set_par_text(par, re.sub(
+                        r'\d{1,2}\.\d{1,2}\.\d{4}', registration, text))
+                else:
+                    _set_par_text(par, 'Зарегистрировано: ' +
+                                  registration.rstrip(' ;') + ';')
+            elif not same_claimant:
+                _set_par_text(par, 'Зарегистрировано:')
+        elif text.startswith('Юридический адрес:'):
+            if legal:
+                _set_par_text(par, 'Юридический адрес: ' + legal + ';')
+            elif not same_claimant:
+                _set_par_text(par, 'Юридический адрес:')
+        elif text.startswith('Банк:'):
+            if bank:
+                _set_par_text(par, 'Банк: ' + bank + ';')
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif text.startswith('Р/сч:'):
+            if rs:
+                _set_par_text(par, 'Р/сч: ' + rs + ';')
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif text.startswith('К/сч:'):
+            if ks:
+                _set_par_text(par, 'К/сч: ' + ks + ';')
+            elif not same_claimant:
+                _set_par_text(par, '')
+        elif text.startswith('БИК:'):
+            if bik:
+                _set_par_text(par, 'БИК: ' + bik + ';')
+            elif not same_claimant:
+                _set_par_text(par, '')
+
+    old_short = _first_nonempty(tpl.get('взыскатель'))
+    if old_short and short_clean and old_short != short_clean:
+        _replace_all_in_pars(pars, old_short, short_clean)
 
 
 def build_document(items, settings, out_path):
@@ -887,6 +1573,7 @@ def build_document(items, settings, out_path):
     for n, (template_path, d) in enumerate(items, 1):
         src = docx.Document(str(template_path))
         slots = analyze(src)
+        template_requisites = extract_requisites(src)
         all_slots.setdefault(str(template_path), slots)
         template_block = [c for c in src.element.body
                           if not c.tag.endswith('}sectPr')]
@@ -897,6 +1584,7 @@ def build_document(items, settings, out_path):
         paras = doc.paragraphs[before:]
         for par in paras:
             unlink_fields(par)
+        apply_iss_header(paras, d, settings, template_requisites)
 
         values = _values_for_row(d, settings)
         if not str(d.get('фио') or '').strip():
@@ -907,14 +1595,23 @@ def build_document(items, settings, out_path):
             if key not in values:
                 continue
             by_para.setdefault(pi, []).append((s, e, values[key]))
+        # ФИО в конце абзаца — запятая из следующего абзаца переносим к нему
+        for key, (pi, s, e) in slots.items():
+            if key == 'фио':
+                move_leading_comma(paras, pi)
+                break
         for pi in sorted(by_para, reverse=True):
             if pi >= len(paras):
                 continue
             for s, e, val in sorted(by_para[pi], reverse=True):
                 apply_value(paras[pi], s, e, val)
 
-        if not first and paras:
-            paras[0].paragraph_format.page_break_before = True
+        if not first and before > 0:
+            # Явный разрыв страницы в конце предыдущего заявления.
+            # Так Word и LibreOffice гарантированно начинают следующий
+            # документ с новой страницы.
+            prev = doc.paragraphs[before - 1]
+            prev.add_run().add_break(WD_BREAK.PAGE)
         first = False
 
     if sect is not None:
@@ -924,13 +1621,17 @@ def build_document(items, settings, out_path):
 
 
 # ──────────────────────────────────────── сопровод приставу (таблица) ──
-def build_accompanying(template_path, docs, out_path):
+def build_accompanying(template_path, docs, out_path, settings=None):
     """Заполнить таблицу в шаблоне сопровода: одна строка на документ.
 
     docs — список словарей со строками таблицы раздела.
+    settings — настройки листа «Настройки» (реквизиты взыскателя/ФССП).
     Возвращает число заполненных строк.
     """
     doc = docx.Document(str(template_path))
+    if docs:
+        apply_iss_header(doc.paragraphs, docs[0], settings or {},
+                         extract_requisites(doc))
     if not doc.tables:
         return 0
     table = doc.tables[0]

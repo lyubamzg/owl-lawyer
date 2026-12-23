@@ -68,6 +68,8 @@ Name: "{app}\incoming"; Flags: uninsneveruninstall
 Source: "packaging\windows\setup-dependencies.ps1"; Flags: dontcopy
 Source: "packaging\windows\requirements.txt"; Flags: dontcopy
 Source: "packaging\windows\dependency-manifest.json"; Flags: dontcopy
+; Also extract the model to {tmp}: PrepareToInstall verifies it before copying files.
+Source: "build\windows\rus.traineddata"; Flags: dontcopy
 Source: "app\*.py"; DestDir: "{app}\app"; Flags: ignoreversion
 Source: "app\features.json"; DestDir: "{app}\app"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "app\icons\*.png"; DestDir: "{app}\app\icons"; Flags: ignoreversion
@@ -75,6 +77,10 @@ Source: "app\input-workbook.xlsx"; DestDir: "{app}\app"; Flags: onlyifdoesntexis
 Source: "app\demo-housing.xlsx"; DestDir: "{app}\app"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "app\demo-family-questionnaire.xlsx"; DestDir: "{app}\app"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "app\demo-consumer-questionnaire.xlsx"; DestDir: "{app}\app"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "app\pretension-templates\*.docx"; DestDir: "{app}\app\pretension-templates"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "app\iss-templates\*.docx"; DestDir: "{app}\app\iss-templates"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "app\data\postal_*.gz"; DestDir: "{app}\app\data"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "app\data\fssp_departments.json"; DestDir: "{app}\app\data"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "templates\*.doc"; DestDir: "{app}\templates"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "incoming\README.txt"; DestDir: "{app}\incoming"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "incoming\demo\README.txt"; DestDir: "{app}\incoming\demo"; Flags: onlyifdoesntexist uninsneveruninstall

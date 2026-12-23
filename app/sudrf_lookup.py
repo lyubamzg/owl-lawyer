@@ -443,12 +443,15 @@ def court_for_addr(addr, typ='СП', cena=None, threshold=50000, region='', offl
         res = lookup(addr, region=region, offline=offline)
     lines, note, court = [], '', None
     if typ == 'СП':
-        court = res.get('ms') or res.get('rs')
+        # судебный приказ выдаёт ТОЛЬКО мировой судья (ст. 121 ГПК РФ):
+        # районный суд вместо него не подставляем — пусть сработает
+        # локальная база судебных участков
+        court = res.get('ms')
         if court:
             lines = [court_header(court)]
             note = f'мировой судья ({court["name"]})'
         else:
-            note = 'подсудный суд по адресу не найден'
+            note = 'мировой судья по адресу не найден'
     else:
         price = float(cena or 0)
         if price <= float(threshold or 0) and res.get('ms'):

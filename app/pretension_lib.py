@@ -145,8 +145,36 @@ def unlink_fields(par):
             el.getparent().remove(el)
 
 
+def insert_at(par, pos, text):
+    """Вставить текст в позицию pos текста абзаца.
+
+    Если в этой точке run' без текста (место под значение) — заполняем
+    его: оформление места сохраняется.
+    """
+    runs = _all_runs(par)
+    offset = 0
+    for run in runs:
+        length = len(run.text)
+        if offset <= pos <= offset + length:
+            if not _has_text(run):
+                run.text = text
+                return True
+            at = pos - offset
+            run.text = run.text[:at] + text + run.text[at:]
+            return True
+        offset += length
+    par.add_run(text)
+    return False
+
+
 def replace_span(par, start, end, new_text):
-    """Заменить символы [start:end) абзаца, сохранив оформление первого run'а."""
+    """Заменить символы [start:end) абзаца, сохранив оформление первого run'а.
+
+    Если диапазон пустой (в шаблоне место есть, а текста в нём нет) —
+    значение вписывается в эту точку, а не теряется.
+    """
+    if end <= start:
+        return insert_at(par, start, new_text)
     first = True
     for r, s, e in _run_map(par):
         if e <= start or s >= end:

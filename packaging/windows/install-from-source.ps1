@@ -40,6 +40,10 @@ if (-not (Test-Path $postalData)) {
     New-Item -ItemType Directory -Path $postalData -Force | Out-Null
     Copy-Item (Join-Path $root 'app\data\postal_*.gz') -Destination $postalData -Force
 }
+# Справочник отделов ФССП — копируем, если его ещё нет (правки не затираем).
+if (-not (Test-Path (Join-Path $postalData 'fssp_departments.json'))) {
+    Copy-Item (Join-Path $root 'app\data\fssp_departments.json') -Destination $postalData -Force
+}
 foreach ($name in @('input-workbook.xlsx', 'demo-housing.xlsx',
                     'demo-family-questionnaire.xlsx', 'demo-consumer-questionnaire.xlsx')) {
     if (-not (Test-Path (Join-Path $app $name))) {

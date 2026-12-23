@@ -21,11 +21,11 @@
     "sha256": "435e6265738470b7ae6498b8a298a4025bacb9349656207ef54d0f069687ce57"
   },
   "TheDocumentFoundation.LibreOffice": {
-    "version": "26.8.1.1",
+    "version": "26.8.3.3",
     "kind": "libreoffice",
-    "filename": "LibreOffice_26.8.1_Win_x86-64.msi",
-    "url": "https://download.documentfoundation.org/libreoffice/stable/26.8.1/win/x86_64/LibreOffice_26.8.1_Win_x86-64.msi",
-    "sha256": "c6298b10cfa1748bcbEdad94c62ce771e240e5021bfd6d7a967cd571b04b5312"
+    "filename": "LibreOffice_26.8.3_Win_x86-64.msi",
+    "url": "https://download.documentfoundation.org/libreoffice/stable/26.8.3/win/x86_64/LibreOffice_26.8.3_Win_x86-64.msi",
+    "sha256": "0e6918c273eabbdbbd800ee0dacbbf130a14c13c2e4cec861b06dd59e015bf94"
   },
   "Microsoft.VCRedist.2015+.x64": {
     "version": "14.51.36247.0",
