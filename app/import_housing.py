@@ -45,6 +45,7 @@ import openpyxl
 
 import platform_utils
 import doc_formats as df
+import gosposhlina
 
 try:                       # суд по адресу ответчика (ГАС «Правосудие»)
     import sudrf_lookup
@@ -200,6 +201,15 @@ def _norm_cell(v):
     return re.sub(r'\s+', ' ', str(v if v is not None else '')).strip()
 
 
+# «сумма не указана» в портянке: пустая ячейка, прочерк или словесная пометка
+BLANK_SUM = {'', '-', '—', '–', 'нет', 'н/д', 'нд', 'не рассчитана',
+             'не рассчитано', 'не указана', 'не указано', 'не посчитана'}
+
+
+def _is_blank_sum(v):
+    return str(v if v is not None else '').strip().lower().replace('ё', 'е').strip(' .') in BLANK_SUM
+
+
 # заголовки столбцов портянки в разных вариантах написания
 PORT_COL_ALIASES = {
     '№ п/п': '№ п/п',
@@ -216,6 +226,13 @@ PORT_COL_ALIASES = {
     'сумма долга пени': 'Сумма долга пени',
     'сумма долга итого': 'Сумма долга итого',
     'общая гп': 'Общая ГП',
+    'гп': 'Общая ГП',
+    'госпошлина': 'Общая ГП',
+    'госпошлина руб': 'Общая ГП',
+    'госпошлина руб.': 'Общая ГП',
+    'госпошлина, руб.': 'Общая ГП',
+    'гос пошлина': 'Общая ГП',
+    'сумма госпошлины': 'Общая ГП',
 }
 
 
@@ -295,7 +312,7 @@ def load_portyanka(path):
 
                 def num(name):
                     v = val(name)
-                    if v in (None, ''):
+                    if v in (None, '') or _is_blank_sum(v):
                         return None
                     try:
                         return float(str(v).replace(' ', '').replace(',', '.'))
@@ -332,9 +349,16 @@ def load_portyanka(path):
     return items, warn
 
 
-def gost_sum(cena, gp):
-    """Заглушка: сверка пошлины появится после таблицы её расчёта."""
-    return 0.0
+def gost_sum(cena, gp, typ='СП'):
+    """Госпошлина: из расчёта бухгалтерии, а если её нет — расчёт по НК РФ.
+
+    Возвращает (сумма, рассчитана_ли_автоматически). Если в портянке
+    пошлина не указана (пустая ячейка), считаем по официальной шкале судов
+    общей юрисдикции: пп. 1–2 п. 1 ст. 333.19 НК РФ.
+    """
+    if gp is not None:
+        return gp, False
+    return gosposhlina.fee_for(cena, typ), True
 
 
 def _pkey(p):
@@ -2721,6 +2745,16 @@ def main():
         housing = (guide.get(ls, {}).get('Тип жилья (текст)')
                    or pv.get('Тип жилья (текст)') or '')
         cena = pv.get('Цена иска, руб.') or ''
+        # госпошлина: если бухгалтерия её не посчитала (в портянке пусто) —
+        # считаем сами по цене иска и типу документа (ст. 333.19 НК РФ)
+        cena_val = _num(cena) if str(cena or '').strip() else None
+        price_for_fee = cena_val if cena_val else total
+        gp_value, gp_auto = gost_sum(price_for_fee, g['gp'], typ)
+        if gp_auto:
+            warn.append(f'ЛС {ls}: госпошлина в расчёте не указана — рассчитана '
+                        f'автоматически: {gp_value} ₽ при цене иска '
+                        f'{price_for_fee:.2f} ₽ ({gosposhlina.formula_note(typ)}). '
+                        'Проверьте по платёжке.')
         # адрес — из справки Ф-9 (если она привязана к этому ЛС), иначе из портянки
         addr, addr_src = resolve_addr(g, f9_items, addr_flags, mo_index)
         addr_stats[addr_src.split(' ')[0]] = addr_stats.get(addr_src.split(' ')[0], 0) + 1
@@ -2768,7 +2802,7 @@ def main():
                             f'«{resp[0]}» — проверьте, кого взыскивать.')
         ws_z.append([n, typ, cat, ls, sud, addr, housing,
                      fmt_d(sost_on(g['d2'])), fmt_d(g['d1']), fmt_d(g['d2']), g['dolg'],
-                     fmt_d(g['d1']), fmt_d(g['d2']), g['peni'], g['gp'], cena, otmena, resp_text,
+                     fmt_d(g['d1']), fmt_d(g['d2']), g['peni'], gp_value, cena, otmena, resp_text,
                      dead_note])
         if cat_f9:
             tenure_log.append(f'ЛС {ls}: {typ} — {cat_f9} (по справке Ф-9: «{ev_f9}»)')

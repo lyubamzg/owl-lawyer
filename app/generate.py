@@ -22,6 +22,7 @@ from pathlib import Path
 
 import openpyxl
 import platform_utils
+import gosposhlina
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Cm, Pt
@@ -318,6 +319,16 @@ def cell_str(v):
     return str(v).strip()
 
 
+# «госпошлина не указана» в таблице расчёта: пустая ячейка, прочерк или
+# словесная пометка вместо суммы. Тогда пошлину считает Сова.
+FEE_NOT_SET = {'', '-', '—', '–', 'нет', 'н/д', 'нд', 'не рассчитана',
+               'не рассчитано', 'не указана', 'не указано', 'не посчитана'}
+
+
+def fee_not_set(value):
+    return cell_str(value).lower().replace('ё', 'е').strip(' .') in FEE_NOT_SET
+
+
 CYR = re.compile('[а-яёА-ЯЁ]')
 LAT = re.compile('[a-zA-Z]')
 FIO_RE = re.compile(r'^[А-ЯЁ][а-яё\-]+(?:\s*\([^()]{1,40}\))? [А-ЯЁ][а-яё\-]+ [А-ЯЁ][а-яё\-]+$')
@@ -545,10 +556,15 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             dates[key] = parse_date(c.get(col))
             if c.get(col) not in (None, '') and dates[key] is None:
                 err(f'Заявление {n} (строка {row}): не распознана дата в поле «{col}»: «{c.get(col)}». Формат: ДД.ММ.ГГГГ.')
-        for col, key in (('Долг, руб.', 'dolg'), ('Пени, руб.', 'peni'), ('Госпошлина, руб.', 'poshlina')):
+        for col, key in (('Долг, руб.', 'dolg'), ('Пени, руб.', 'peni')):
             sums[key] = parse_sum(c.get(col))
             if sums[key] is None:
                 err(f'Заявление {n} (строка {row}): не распознана сумма в поле «{col}»: «{c.get(col)}».')
+        raw_posh = cell_str(c.get('Госпошлина, руб.'))
+        sums['poshlina'] = parse_sum(raw_posh)
+        if sums['poshlina'] is None and not fee_not_set(raw_posh):
+            err(f'Заявление {n} (строка {row}): не распознана сумма в поле '
+                f'«Госпошлина, руб.»: «{raw_posh}».')
 
         if dates.get('d1') and dates.get('d2') and dates['d1'] > dates['d2']:
             err(f'Заявление {n} (строка {row}): «Долг: с» позже «Долг: по».')
@@ -573,10 +589,20 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
                             'проверьте: по общему правилу достаточно судебного приказа.')
 
         cena = parse_sum(c.get('Цена иска, руб.'))
+        auto_cena = (sums.get('dolg') or 0) + (sums.get('peni') or 0)
         if cena is not None and sums.get('dolg') is not None:
-            auto = sums['dolg'] + (sums.get('peni') or 0)
-            if abs(cena - auto) > 0.011:
-                warnings.append(f'Заявление {n} (строка {row}): указанная цена иска {auto:.2f} ≠ долг + пени ({cena:.2f}). Проверьте.')
+            if abs(cena - auto_cena) > 0.011:
+                warnings.append(f'Заявление {n} (строка {row}): указанная цена иска {cena:.2f} ≠ долг + пени ({auto_cena:.2f}). Проверьте.')
+        # Госпошлина: если бухгалтерия её не посчитала (ячейка пустая или
+        # прочерк) — считаем сами по официальной шкале судов общей юрисдикции
+        # (пп. 1–2 п. 1 ст. 333.19 НК РФ). Указанную в расчёте сумму не трогаем.
+        if sums.get('poshlina') is None and fee_not_set(raw_posh):
+            price_for_fee = cena if cena is not None else auto_cena
+            sums['poshlina'] = gosposhlina.fee_for(price_for_fee, typ)
+            warnings.append(f'Заявление {n} (строка {row}): госпошлина не указана — '
+                            f'рассчитана автоматически: {sums["poshlina"]} ₽ '
+                            f'при цене иска {price_for_fee:.2f} ₽ '
+                            f'({gosposhlina.formula_note(typ)}). Проверьте по платёжке.')
 
         # лица из графы «собственник/наниматель» справки Ф-9 (объединяем все её строки)
         graphs = []
