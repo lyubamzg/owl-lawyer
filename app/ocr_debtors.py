@@ -54,8 +54,11 @@ def ocr_image(path: Path) -> str:
 
 def run_tesseract(img: Path) -> str:
     out = OUT_DIR / platform_utils.ascii_filename(img.stem)
+    # Рабочая папка фиксирована: Tesseract ищет модели по относительному
+    # пути, который задан в переменной окружения.
     subprocess.run(['tesseract', str(img), str(out), '-l', 'rus', '--psm', '4'],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, cwd=BASE,
+                   env=platform_utils.child_env())
     return (out.with_suffix('.txt')).read_text(encoding='utf-8')
 
 

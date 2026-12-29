@@ -642,7 +642,8 @@ def ocr_scan(path, cache_dir=None):
         for img in sorted(img_dir.glob('p-*.png')):
             out = cache_dir / platform_utils.ascii_filename(img.stem)
             subprocess.run(['tesseract', str(img), str(out), '-l', 'rus',
-                            '--psm', '6'], check=True, capture_output=True)
+                            '--psm', '6'], check=True, capture_output=True, cwd=BASE,
+                           env=platform_utils.child_env())
             pages.append((out.with_suffix('.txt')).read_text(
                 encoding='utf-8', errors='replace'))
             try:

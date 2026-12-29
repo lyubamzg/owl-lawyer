@@ -169,9 +169,11 @@ def run_tesseract(img, out_dir=None, psm='4'):
     out_dir = Path(out_dir or img.parent)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / platform_utils.ascii_filename(img.stem)
+    # Рабочая папка фиксирована: Tesseract ищет модели по относительному
+    # пути, который задан в переменной окружения.
     subprocess.run(['tesseract', str(img), str(out), '-l', 'rus',
                     '--psm', str(psm)],
-                   check=True, capture_output=True,
+                   check=True, capture_output=True, cwd=BASE,
                    env=platform_utils.child_env())
     return out.with_suffix('.txt').read_text(encoding='utf-8', errors='replace')
 

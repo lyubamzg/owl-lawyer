@@ -676,11 +676,13 @@ def ocr_pdf(path: Path, tmpdir: Path):
     for img in imgs:
         n = int(re.search(r'p-(\d+)', img.stem).group(1))
         subprocess.run(['tesseract', str(img), str(tmpdir / f't{n}'), '-l', 'rus',
-                        '--psm', '4'], check=True, capture_output=True)
+                        '--psm', '4'], check=True, capture_output=True, cwd=BASE,
+                       env=platform_utils.child_env())
         txt = (tmpdir / f't{n}.txt').read_text(encoding='utf-8')
         if _need_second_ocr(txt):
             subprocess.run(['tesseract', str(img), str(tmpdir / f'b{n}'), '-l', 'rus',
-                            '--psm', '6'], check=True, capture_output=True)
+                            '--psm', '6'], check=True, capture_output=True, cwd=BASE,
+                           env=platform_utils.child_env())
             extra = (tmpdir / f'b{n}.txt').read_text(encoding='utf-8')
             if extra.strip():
                 txt = txt + '\n' + extra

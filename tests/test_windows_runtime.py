@@ -38,7 +38,9 @@ class WindowsRuntimeTests(unittest.TestCase):
                            'tessdata_dir': str(model)})
         platform.configure_windows_tools()
         self.assertEqual(os.environ['PATH'].split(os.pathsep), [str(tools), 'original-path'])
-        self.assertEqual(os.environ['TESSDATA_PREFIX'], str(model))
+        # Путь отдаётся относительным: Tesseract переводит его через
+        # ANSI-кодировку, и кириллица в абсолютном пути ломает поиск моделей.
+        self.assertEqual(os.environ['TESSDATA_PREFIX'], os.path.join('..', 'tessdata'))
 
     def test_relative_paths_make_package_relocatable(self):
         tools = self.root / 'tools' / 'tesseract'; tools.mkdir(parents=True)
@@ -50,8 +52,22 @@ class WindowsRuntimeTests(unittest.TestCase):
                            'soffice': 'tools/libreoffice/program/soffice.exe'})
         platform.configure_windows_tools()
         self.assertEqual(os.environ['PATH'].split(os.pathsep)[0], str(tools))
-        self.assertEqual(os.environ['TESSDATA_PREFIX'], str(model))
+        self.assertEqual(os.environ['TESSDATA_PREFIX'], os.path.join('..', 'tessdata'))
         self.assertEqual(platform.soffice_cmd(), str(office))
+
+    def test_model_folder_next_to_tesseract_is_used_as_fallback(self):
+        """Если папка моделей недостижима из рабочей папки, берём копию рядом с tesseract.exe."""
+        fallback = self.root / 'tools' / 'tesseract' / 'tessdata'
+        fallback.mkdir(parents=True)
+        (fallback / 'rus.traineddata').write_bytes(b'model')
+        far = Path('/opt/не-доступно/tessdata')
+        self.assertEqual(platform.tessdata_prefix(far),
+                         os.path.join('..', 'tools', 'tesseract', 'tessdata'))
+
+    def test_absolute_path_is_used_when_relative_is_impossible(self):
+        """Путь на другом диске не приводится относительным — остаётся абсолютным."""
+        far = Path('Z:\\Другой диск\\tessdata')
+        self.assertEqual(platform.tessdata_prefix(far), str(far))
 
     def test_broken_config_does_not_break_startup(self):
         (self.root / 'runtime-tools.json').write_text('{bad json')

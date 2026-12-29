@@ -78,8 +78,11 @@ def norm_date(s):
 def run_tesseract(img: Path, out_dir: Path = None) -> str:
     out_dir = Path(out_dir) if out_dir else img.parent
     out = out_dir / platform_utils.ascii_filename(img.stem)
+    # Рабочая папка фиксирована: Tesseract ищет модели по относительному
+    # пути, который задан в переменной окружения.
     subprocess.run(['tesseract', str(img), str(out), '-l', 'rus', '--psm', '4'],
-                   check=True, capture_output=True, env=platform_utils.child_env())
+                   check=True, capture_output=True, cwd=BASE,
+                   env=platform_utils.child_env())
     return out.with_suffix('.txt').read_text(encoding='utf-8')
 
 

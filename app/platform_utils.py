@@ -24,6 +24,37 @@ def _runtime_path(value):
     return path if path.is_absolute() else BASE.parent / path
 
 
+def tessdata_prefix(directory):
+    """Путь к папке моделей OCR в виде, который понимает Tesseract.
+
+    Tesseract под Windows переводит TESSDATA_PREFIX через системную
+    ANSI-кодировку: кириллица в абсолютном пути превращается в «?»
+    и модели не находятся. Поэтому, когда возможно, отдаём относительный
+    путь от рабочей папки программы — он состоит только из ASCII-символов
+    и остаётся читаемым в любой системе.
+    """
+    directory = Path(directory)
+
+    def relative_to_base(target):
+        try:
+            relative = os.path.relpath(target, BASE)
+        except ValueError:
+            return ''
+        return relative if relative.isascii() else ''
+
+    relative = relative_to_base(directory)
+    if relative:
+        return relative
+    # Запасная копия моделей лежит рядом с tesseract.exe — на случай
+    # прямого вызова программы из командной строки.
+    local = BASE.parent / 'tools' / 'tesseract' / 'tessdata'
+    if local.is_dir():
+        relative = relative_to_base(local)
+        if relative:
+            return relative
+    return str(directory)
+
+
 def configure_windows_tools():
     """Подключить частные OCR/PDF/Office-компоненты, не меняя системный PATH.
 
@@ -58,7 +89,7 @@ def configure_windows_tools():
     if isinstance(model, str) and model.strip():
         directory = _runtime_path(model.strip())
         if directory.is_dir():
-            os.environ['TESSDATA_PREFIX'] = str(directory)
+            os.environ['TESSDATA_PREFIX'] = tessdata_prefix(directory)
 
     office = data.get('soffice')
     if isinstance(office, str) and office.strip():
