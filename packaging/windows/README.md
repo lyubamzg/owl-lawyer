@@ -1,6 +1,6 @@
 # Windows installer
 
-`installer.iss` builds a per-user Inno Setup wizard, `SOVA-Setup-0.2.1-x64.exe`.
+`installer.iss` builds a per-user Inno Setup wizard, `SOVA-Setup-0.2.2-x64.exe`.
 Targets x64 Windows 10 1803+ and Windows 11. The installer is online: missing
 third-party packages and Python wheels are downloaded during setup. The app
 itself uses no network services.
@@ -14,8 +14,8 @@ installation folder), then run from the repository root:
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1
 ```
 
-Output: `dist/SOVA-Setup-0.2.1-x64.exe` and its SHA-256 file.
-`-Version 0.2.1` overrides the version. The build downloads the official Russian
+Output: `dist/SOVA-Setup-0.2.2-x64.exe` and its SHA-256 file.
+`-Version 0.2.2` overrides the version. The build downloads the official Russian
 OCR model from `tesseract-ocr/tessdata_fast` tag `4.1.0`, checks its pinned SHA-256,
 and wraps the existing owl PNG in a Windows ICO container.
 The OCR model's Apache 2.0 license is included under `licenses/`.
@@ -94,7 +94,7 @@ Silent installation is supported by Inno Setup. Default tasks install missing
 components and LibreOffice; select tasks explicitly for managed deployments:
 
 ```powershell
-.\SOVA-Setup-0.2.1-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="installmissing,libreoffice,desktopicon"
+.\SOVA-Setup-0.2.2-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="installmissing,libreoffice,desktopicon"
 ```
 
 Third-party installers can still request UAC. With all dependencies preinstalled,

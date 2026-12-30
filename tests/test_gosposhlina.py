@@ -82,8 +82,10 @@ class GosposhlinaIntegrationTests(unittest.TestCase):
         errors, warnings = [], []
         docs, bad = generate.normalize_claims(claims, debtors, errors, warnings, f9,
                                               auto_court=False)
-        self.assertIn('1', bad)
-        self.assertNotIn('2', bad)
+        # ошибки хранятся по номеру строки листа: только первое заявление (№ 1)
+        row0 = claims[0]['_row']
+        self.assertEqual(set(bad), {row0})
+        self.assertEqual(bad[row0]['num'], '1')
 
     def test_import_fallback_and_provided_value(self):
         self.assertEqual(import_housing.gost_sum(7587.25, None, 'СП'), (2000, True))

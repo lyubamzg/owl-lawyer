@@ -300,15 +300,38 @@ def fmt_date(d):
     return f'{d:%d.%m.%Y}' if d else ''
 
 
+# Одно число целиком: «1 234,56», «-125,40», «125.4», «1 000 руб.», «500 ₽».
+# Пробелы внутри — только как разделитель тысяч (по три цифры).
+_SUM_FMT_RE = re.compile(
+    r'^[+-]?(?:\d{1,3}(?: \d{3})+|\d+)(?:[.,]\d{1,2})?(?: ?(?:₽|руб\.?|р\.?))?$',
+    re.IGNORECASE)
+
+
 def parse_sum(v):
-    if v is None or str(v).strip() == '':
+    """Сумма из ячейки → float (знак сохраняется) или None.
+
+    Строка должна целиком походить на одно число. Раньше из строки выкидывалось
+    всё, кроме цифр и точки: «-125,40» превращалось в +125,40, а диапазон
+    «10–20» — в 1020. Теперь непонятная запись возвращает None и попадает
+    в ошибки — её поправят вручную.
+    """
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return float(v)
-    s = str(v).replace(' ', ' ').replace(' ', '').replace(',', '.')
-    s = re.sub(r'[^0-9.]', '', s)
+    s = str(v).strip().replace(' ', ' ').replace(' ', ' ')
+    s = s.replace('−', '-')          # типографский минус
+    if not s:
+        return None
+    if not _SUM_FMT_RE.match(s):
+        return None
+    s = s.replace(' ', '')
+    s = re.sub(r'(?i)(₽|руб\.?|р\.?)$', '', s)
+    s = s.replace(',', '.')
+    if s.count('.') > 1:
+        return None
     try:
-        return float(s) if s else None
+        return float(s)
     except ValueError:
         return None
 
@@ -430,6 +453,34 @@ def fem_heuristic(fio):
     return looks_female(fio)
 
 
+def _norm_fio_text(s):
+    """ФИО для точного сравнения: регистр, «ё», лишние пробелы и точки не важны."""
+    return re.sub(r'\s+', ' ', cell_str(s)).lower().replace('ё', 'е').strip(' .')
+
+
+def match_graph_person(gname, persons):
+    """Найти лицо из графы Ф-9 среди отобранных persons → (person | None, ambiguous).
+
+    Точное полное ФИО важнее общих инициалов: «Иванов Илья Павлович» из графы
+    не подменяется «Ивановым Иваном Петровичем». Если подходят несколько
+    разных людей (одинаковые фамилия и инициалы) — (None, True): выбирать
+    «первого попавшегося» нельзя, заявление уходит на ручную проверку.
+    """
+    g_norm = _norm_fio_text(gname)
+    exact = [q for q in persons if _norm_fio_text(q['fio']) == g_norm]
+    if len(exact) == 1:
+        return exact[0], False
+    if len(exact) > 1:
+        return None, True
+    key = fio_key(gname)
+    same = [q for q in persons if fio_key(q['fio']) == key]
+    if len(same) == 1:
+        return same[0], False
+    if len(same) > 1:
+        return None, True
+    return None, False
+
+
 DEATH_IN_F9_RE = re.compile(r'(?i)выписан[аи]?\s+по\s+смерти')
 HEIR_DEAD_RE = re.compile(
     r'Выдана\s+гр[а-яё.]*\s+([А-ЯЁ][^\n(]{3,70}?)[\s(]*\(?\s*умер\w*', re.IGNORECASE)
@@ -456,25 +507,37 @@ def f9_dead_subject(text):
 
 
 def resolve_graph_person(gname, dlist, warnings, ls):
-    """Лицо из графы Ф-9 → словарь person; паспорт/др.р. подтягиваются из листа «Должники»."""
-    key = fio_key(gname)
-    full, dr, place, pasport = gname, None, '', ''
-    for dd in dlist:
-        row_key = fio_key(cell_str(dd.get('ФИО полностью')))
-        if row_key == key:
-            full = cell_str(dd.get('ФИО полностью'))
-            dr_raw = dd.get('Дата рождения')
-            dr = parse_date(dr_raw)
-            place = cell_str(dd.get('Место рождения'))
-            pasport = cell_str(dd.get('Паспорт (кем и когда выдан)'))
-            break
-    if full != gname:
-        pass
+    """Лицо из графы Ф-9 → словарь person; паспорт/др.р. подтягиваются из листа «Должники».
+
+    Сначала ищем точное совпадение полного ФИО, затем единственное совпадение
+    по фамилии и инициалам. Если подходят несколько человек — не угадываем:
+    предупреждаем и берём имя из графы без паспортных данных.
+    """
+    g_norm = _norm_fio_text(gname)
+    exact = [dd for dd in dlist if _norm_fio_text(dd.get('ФИО полностью')) == g_norm]
+    if len(exact) > 1:
+        warnings.append(f'ЛС {ls}: на листе «Должники» несколько строк с ФИО «{gname}» — взята первая.')
+        exact = exact[:1]
+    pick = None
+    if len(exact) == 1:
+        pick = exact[0]
     else:
+        key = fio_key(gname)
+        cands = [dd for dd in dlist if fio_key(cell_str(dd.get('ФИО полностью'))) == key]
+        if len(cands) == 1:
+            pick = cands[0]
+        elif len(cands) > 1:
+            warnings.append(f'ЛС {ls}: в графе Ф-9 «{gname}» подходят несколько человек с листа '
+                            '«Должники» (' + '; '.join(cell_str(x.get('ФИО полностью')) for x in cands)
+                            + ') — документ собран по имени из графы, допишите данные вручную.')
+    if pick is None:
         warnings.append(f'ЛС {ls}: лицо из графы Ф-9 «{gname}» не найдено на листе «Должники» — '
                         'допишите его там полностью (дата рождения, паспорт) и перезапустите сбор.')
-    return {'fio': full, 'fem': fem_heuristic(full), 'dr': dr,
-            'place': place, 'pasport': pasport}
+        return {'fio': gname, 'fem': fem_heuristic(gname), 'dr': None, 'place': '', 'pasport': ''}
+    full = cell_str(pick.get('ФИО полностью'))
+    return {'fio': full, 'fem': fem_heuristic(full), 'dr': parse_date(pick.get('Дата рождения')),
+            'place': cell_str(pick.get('Место рождения')),
+            'pasport': cell_str(pick.get('Паспорт (кем и когда выдан)'))}
 
 
 # ---------------------------------------------------------------- сверка ----
@@ -485,8 +548,10 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
     for d in debtors:
         by_ls_deb.setdefault(cell_str(d.get('Лицевой счёт')), []).append(d)
 
-    bad_claim = {}   # № заявления → [ошибки] — заявления с ошибками не собираются,
-                     # остальные формируются без них (частичная генерация)
+    bad_claim = {}   # строка листа «Заявления» → {'num': №, 'errors': [ошибки]} — такие
+                     # заявления не собираются, остальные формируются без них (частичная
+                     # генерация). Ключ — номер строки, а не отображаемый №: две строки
+                     # с одинаковым № не должны исключать друг друга.
 
     for c in claims:
         row = c['_row']
@@ -566,6 +631,11 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             err(f'Заявление {n} (строка {row}): не распознана сумма в поле '
                 f'«Госпошлина, руб.»: «{raw_posh}».')
 
+        for key, label in (('dolg', 'Долг, руб.'), ('peni', 'Пени, руб.'),
+                           ('poshlina', 'Госпошлина, руб.')):
+            if sums.get(key) is not None and sums[key] < 0:
+                err(f'Заявление {n} (строка {row}): отрицательная сумма в поле «{label}»: '
+                    f'{sums[key]:.2f}. Проверьте знак.')
         if dates.get('d1') and dates.get('d2') and dates['d1'] > dates['d2']:
             err(f'Заявление {n} (строка {row}): «Долг: с» позже «Долг: по».')
         if dates.get('p1') and dates.get('p2') and dates['p1'] > dates['p2']:
@@ -589,6 +659,8 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
                             'проверьте: по общему правилу достаточно судебного приказа.')
 
         cena = parse_sum(c.get('Цена иска, руб.'))
+        if cena is not None and cena < 0:
+            err(f'Заявление {n} (строка {row}): отрицательная цена иска: {cena:.2f}.')
         auto_cena = (sums.get('dolg') or 0) + (sums.get('peni') or 0)
         if cena is not None and sums.get('dolg') is not None:
             if abs(cena - auto_cena) > 0.011:
@@ -822,18 +894,30 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
             # СП (по указанию юриста): приказ на КАЖДОЕ лицо графы «собственник/наниматель»,
             # зарегистрированные НЕ входят; приказов ровно столько, сколько лиц в графе
             for gi, g in enumerate(graphs, 1):
-                match = next((q for q in persons if fio_key(q['fio']) == fio_key(g)), None)
+                match, ambiguous = match_graph_person(g, persons)
+                if ambiguous:
+                    err(f'Заявление {n} (строка {row}, ЛС {ls}): в графе Ф-9 «{g}» — несколько человек '
+                        'с такими же фамилией и инициалами на листе «Должники» ('
+                        + '; '.join(q['fio'] for q in persons if fio_key(q['fio']) == fio_key(g))
+                        + '). Укажите полное ФИО в справке или уберите лишнюю строку до формирования.')
+                    continue
                 p = match if match else resolve_graph_person(g, dlist, warnings, ls)
                 norm.append({**base, 'persons': [p], 'part': gi, 'parts': len(graphs)})
             if claim_errors:
-                bad_claim[n] = claim_errors
+                bad_claim[row] = {'num': n, 'errors': claim_errors}
             continue
         if isk_graph_mode:
             # ИСК (по указанию юриста): собственник/наниматель из графы + совершеннолетние
             # зарегистрированные — ВСЕ в одном документе; несовершеннолетние исключаются
             persons_isk, have = [], set()
             for g in graphs:
-                match = next((q for q in persons if fio_key(q['fio']) == fio_key(g)), None)
+                match, ambiguous = match_graph_person(g, persons)
+                if ambiguous:
+                    err(f'Заявление {n} (строка {row}, ЛС {ls}): в графе Ф-9 «{g}» — несколько человек '
+                        'с такими же фамилией и инициалами на листе «Должники» ('
+                        + '; '.join(q['fio'] for q in persons if fio_key(q['fio']) == fio_key(g))
+                        + '). Укажите полное ФИО в справке или уберите лишнюю строку до формирования.')
+                    continue
                 if match:
                     persons_isk.append(match)
                 else:
@@ -855,11 +939,11 @@ def normalize_claims(claims, debtors, errors, warnings, f9=None, auto_court=Fals
                                     f'{q["fio"]}, {q["dr"].strftime("%d.%m.%Y")}.')
             norm.append({**base, 'persons': persons_isk})
             if claim_errors:
-                bad_claim[n] = claim_errors
+                bad_claim[row] = {'num': n, 'errors': claim_errors}
             continue
         norm.append({**base, 'persons': persons})
         if claim_errors:
-            bad_claim[n] = claim_errors
+            bad_claim[row] = {'num': n, 'errors': claim_errors}
     return norm, bad_claim
 
 
@@ -963,9 +1047,11 @@ def apply_jurisdiction(docs, cfg, warnings):
                     idx, level = idx3, level3
                     src = ('локальная база индексов ОПС' +
                            ('; индекс населённого пункта, уточнить по дому' if vague3 else ''))
-            if not idx and postrf_index is not None:
+            if not idx and postrf_index is not None and not base_only:
                 # ГАС «Правосудие» не ответил или не нашёл — берём индекс
-                # с сайта «Почты России» (тот же справочник ФИАС, открытый доступ)
+                # с сайта «Почты России» (тот же справочник ФИАС, открытый доступ).
+                # При источнике «база» внешние запросы запрещены — остаётся только
+                # локальная база индексов.
                 idx2, level2, note2 = postrf_index.postal_code(addr)
                 if idx2:
                     idx, level, src = idx2, level2, note2
@@ -1017,14 +1103,15 @@ def apply_jurisdiction(docs, cfg, warnings):
                     warnings.append(f'Заявление {c["num"]} (ЛС {c["ls"]}): суд в шапке определён '
                                     f'по адресу — {note}.')
             elif not manual:
-                dropped.append((c['num'], f'Заявление {c["num"]} (ЛС {c["ls"]}): суд не найден '
-                                          f'по адресу «{addr}» и не указан вручную — документ '
-                                          f'не сформирован.'))
+                dropped.append((c.get('row', c['num']), c['num'],
+                                f'Заявление {c["num"]} (ЛС {c["ls"]}): суд не найден '
+                                f'по адресу «{addr}» и не указан вручную — документ '
+                                f'не сформирован.'))
             else:
                 warnings.append(f'Заявление {c["num"]} (ЛС {c["ls"]}): суд по адресу «{addr}» '
                                 f'определить не удалось — в шапке оставлен суд, указанный вручную '
                                 f'({manual}).')
-    keep = [c for c in docs if c['num'] not in {n for n, _ in dropped}]
+    keep = [c for c in docs if c.get('row', c['num']) not in {rw for rw, _, _ in dropped}]
     return keep, dropped
 
 
@@ -1388,27 +1475,39 @@ def main():
     auto_court = sudrf_lookup is not None and _flag(_cfg_get(cfg, 'подсудность (авто)'), True)
     docs, bad_claim = normalize_claims(claims, debtors, errors, warnings, f9_texts,
                                         auto_court=auto_court)
-    docs = [c for c in docs if c['num'] not in bad_claim]
+    docs = [c for c in docs if c['row'] not in bad_claim]
     if auto_court or _flag(_cfg_get(cfg, 'индекс в адресе'), True):
         print('Определяю суд и почтовый индекс по адресу (ГАС «Правосудие»)…', flush=True)
     docs, dropped = apply_jurisdiction(docs, cfg, warnings)
-    for num, msg in dropped:
-        bad_claim.setdefault(num, []).append(msg)
+    for rw, num, msg in dropped:
+        bad_claim.setdefault(rw, {'num': num, 'errors': []})['errors'].append(msg)
         errors.append(msg)
     for c in docs:   # текст справки Ф-9 в документ не вставляется (её прикладывают
         if not c.get('f9_texts'):   # вручную), но по ней определяется состав лиц —
             warnings.append(f'Заявление {c["num"]} (ЛС {c["ls"]}): справка формы 9 не привязана — '
                             'состав должников может быть неполным; проверьте импорт Ф-9.')
 
+    # каждый запуск — своя новая папка: раньше папка называлась с точностью до минуты
+    # и второй запуск в ту же минуту подкладывал документы в чужой реестр
     stamp = datetime.now().strftime('%Y-%m-%d_%H-%M')
-    out_dir = BASE / 'output' / stamp
+    out_root = BASE / 'output'
+    out_root.mkdir(parents=True, exist_ok=True)
+    out_dir, n_try = out_root / stamp, 1
+    while True:
+        try:
+            out_dir.mkdir()
+            break
+        except FileExistsError:
+            n_try += 1
+            out_dir = out_root / f'{stamp}_{n_try}'
 
     report = ['ОТЧЁТ-СВЕРКИ', f'Книга: {book.name}', f'Заявлений: {len(docs)}', '']
     if bad_claim:
         report.append(f'ОШИБКИ — заявлений не сформировано: {len(bad_claim)} (остальное собрано):')
-        for nn in sorted(bad_claim, key=lambda x: (len(x), x)):
-            report.append(f'  ✗ № {nn}:')
-            report += [f'      {m}' for m in bad_claim[nn]]
+        for rw in sorted(bad_claim):
+            item = bad_claim[rw]
+            report.append(f'  ✗ № {item["num"]} (строка {rw}):')
+            report += [f'      {m}' for m in item['errors']]
         report.append('')
     if errors:
         report.append('ОШИБКИ (прочие):')
@@ -1419,8 +1518,7 @@ def main():
         report += [f'  ⚠ {w}' for w in warnings]
         report.append('')
 
-    rows = []
-    out_dir.mkdir(parents=True, exist_ok=True)
+    rows, rows_src = [], []
     ok, failed = 0, 0
     for di, c in enumerate(docs, 1):
         print(f'[{di}/{len(docs)}] собираю документ № {c["num"]}…', flush=True)
@@ -1441,6 +1539,7 @@ def main():
                          ' / '.join(map(str, c['sud'])),
                          'дата рождения ответчика не установлена — вписать вручную'
                          if any(p.get('no_dr') for p in c['persons']) else ''])
+            rows_src.append(c['row'])
             ok += 1
         except Exception as ex:  # noqa: BLE001
             failed += 1
@@ -1459,9 +1558,16 @@ def main():
     ws.append(heads)
     for r in rows:
         ws.append(r)
+    # если одно требование раздроблено на несколько документов (по человеку),
+    # в итоге реестра оно учитывается один раз — иначе сумма задваивается
+    seen_src, uniq_rows = set(), []
+    for rw, r in zip(rows_src, rows):
+        if rw not in seen_src:
+            seen_src.add(rw)
+            uniq_rows.append(r)
     sums_row = ['ИТОГО', '', '', '', '', '', '', '', '',
-                sum(r[9] for r in rows), '', '', sum(r[12] for r in rows),
-                sum(r[13] for r in rows), sum(r[14] for r in rows), '', '']
+                sum(r[9] for r in uniq_rows), '', '', sum(r[12] for r in uniq_rows),
+                sum(r[13] for r in uniq_rows), sum(r[14] for r in uniq_rows), '', '']
     ws.append(sums_row)
     for j, w in enumerate((5, 40, 6, 12, 12, 35, 35, 11, 11, 12, 11, 11, 12, 14, 14, 30, 42), 1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = w
@@ -1473,6 +1579,10 @@ def main():
         report.append(f'ТРЕБУЮТ ДОПОЛНЕНИЯ ({len(need)}): у ответчика нет даты рождения — '
                       'заявления № ' + ', '.join(str(r[0]) for r in need)
                       + '. Впишите дату на листе «Должники» и пересоберите документы.')
+    if len(rows) > len(uniq_rows):
+        report.append(f'В реестре {len(rows)} документов по {len(uniq_rows)} исходным требованиям: '
+                      'по одному требованию собрано несколько документов (на каждого человека) — '
+                      'в строке «ИТОГО» сумма требования учтена один раз.')
     report.append(f'Сформировано документов: {ok} в папку: {out_dir}')
 
     text = '\n'.join(report)
@@ -1480,6 +1590,11 @@ def main():
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(text, encoding='utf-8')
     print(text)
+    if ok == 0:
+        print('')
+        print('ДОКУМЕНТЫ НЕ СФОРМИРОВАНЫ: ни одно заявление не прошло проверку. '
+              'Исправьте замечания из отчёта (они перечислены выше) и перезапустите сбор.')
+        sys.exit(2)
 
 
 if __name__ == '__main__':

@@ -31,6 +31,7 @@
 по ЛС есть Ф-9, полный состав должников берётся из неё, портянка даёт
 суммы/адрес/период/тип.
 """
+import hashlib
 import re
 import shutil
 import subprocess
@@ -668,11 +669,20 @@ def ocr_pdf(path: Path, tmpdir: Path):
     проживания), но признак категории не распознался, читается ещё раз
     в режиме `--psm 6` — он лучше берёт залитый/затёртый блок.
 
+    Фото и сканы (png, jpg, tif, bmp, webp) распознаются напрямую, без
+    pdftoppm: раньше они уходили в преобразователь PDF и давали 0 привязок.
+    tmpdir должен быть СВОИМ для каждого файла (его создаёт load_f9_files).
     """
-    subprocess.run(['pdftoppm', '-r', '300', '-gray', '-png',
-                    str(path), str(tmpdir / 'p')], check=True)
+    path = Path(path)
+    if path.suffix.lower() in df.IMAGE_EXT:
+        img = tmpdir / ('p-1' + path.suffix.lower())
+        shutil.copy2(path, img)
+        imgs = [img]
+    else:
+        subprocess.run(['pdftoppm', '-r', '300', '-gray', '-png',
+                        str(path), str(tmpdir / 'p')], check=True)
+        imgs = sorted(tmpdir.glob('p-*.png'), key=lambda p: int(re.search(r'p-(\d+)', p.stem).group(1)))
     pages = []
-    imgs = sorted(tmpdir.glob('p-*.png'), key=lambda p: int(re.search(r'p-(\d+)', p.stem).group(1)))
     for img in imgs:
         n = int(re.search(r'p-(\d+)', img.stem).group(1))
         subprocess.run(['tesseract', str(img), str(tmpdir / f't{n}'), '-l', 'rus',
@@ -1933,7 +1943,9 @@ def match_page_ls(t, prs, known, known_persons, port_index=None):
 
 
 
-F9_OCR_VERSION = '4'   # меняем, когда улучшаем распознавание — кэш пересчитается
+F9_OCR_VERSION = '5'   # меняем, когда улучшаем распознавание — кэш пересчитается
+# (5: фото Ф-9 распознаются напрямую, у каждого файла свой временный каталог,
+#  кэш привязан к содержимому файла, а не к имени)
 
 
 def read_cached_pages(path):
@@ -1988,7 +2000,6 @@ def ls_from_filename(stem):
 
 
 def load_f9_files(paths, report, warn, known_ls=(), known_persons=None, port_index=None):
-    tmp = Path(tempfile.mkdtemp(prefix='f9ocr-'))
     paths = sorted(paths, key=_f9_page_key)
     out_dir = BASE / 'output' / 'f9-text'
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2005,22 +2016,33 @@ def load_f9_files(paths, report, warn, known_ls=(), known_persons=None, port_ind
             warn.append('Ф-9 индекс: ' + w)
     total_paths = len(paths)
     for pi, path in enumerate(paths, 1):
-        cached = out_dir / platform_utils.ascii_filename(path.stem + '.txt')
+        # кэш привязан к содержимому файла: файлы с одинаковым именем из разных
+        # папок (a/scan.pdf и b/scan.pdf) больше не подменяют друг друга
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as ex:
+            warn.append(f'Ф-9 «{path.name}»: не удалось прочитать файл ({ex})')
+            continue
+        cached = out_dir / (platform_utils.ascii_filename(path.stem) + '-' + digest[:16] + '.txt')
         pages = []
-        # распознавание не менялось, файл PDF не обновлялся — берём из кэша
-        if cached.exists() and cached.stat().st_mtime >= path.stat().st_mtime:
+        if cached.exists():
             pages = read_cached_pages(cached)
         if not pages:
             try:
-                pages = ocr_pdf(path, tmp)
+                # у каждого файла свой временный каталог: после короткого PDF
+                # в общем каталоге оставались страницы предыдущего длинного,
+                # и они приписывались следующему файлу (чужие люди в документе)
+                with tempfile.TemporaryDirectory(prefix='f9ocr-') as td:
+                    pages = ocr_pdf(path, Path(td))
             except Exception as ex:  # noqa: BLE001
                 warn.append(f'Ф-9 «{path.name}»: не удалось распознать ({ex})')
                 continue
             print(f'[{pi}/{total_paths}] {path.name}: распознано страниц: {len(pages)}', flush=True)
-            cached.write_text(
-                f'=== версия {F9_OCR_VERSION} ===\n\n'
-                + ''.join(f'\n\n=== страница {n} ===\n\n{t}\n\n=== конец страницы ===\n\n'
-                          for n, t in pages), encoding='utf-8')
+            if pages:
+                cached.write_text(
+                    f'=== версия {F9_OCR_VERSION} ===\n=== файл {digest} ===\n\n'
+                    + ''.join(f'\n\n=== страница {n} ===\n\n{t}\n\n=== конец страницы ===\n\n'
+                              for n, t in pages), encoding='utf-8')
         else:
             print(f'[{pi}/{total_paths}] {path.name}: из сохранённого распознавания', flush=True)
         lm = re.search(r'ЛС\s*[:№]?\s*([0-9]{6,12})', path.stem, re.IGNORECASE)

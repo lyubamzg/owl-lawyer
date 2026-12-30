@@ -13,7 +13,9 @@
 (.doc/.rtf/.odt → .docx, .xls/.ods/.csv → .xlsx) к понятному приложению.
 """
 import csv
+import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 import platform_utils
@@ -182,19 +184,23 @@ def ocr_pages(path, out_dir=None, psm='6'):
     """Скан или фото → список текстов по страницам.
 
     PDF распознаётся постранично (pdftoppm 300 dpi), картинка — как есть.
+    Каждый вызов работает в своём временном подкаталоге: страницы одного PDF
+    не смешиваются с оставшимися страницами другого файла с тем же именем
+    («a/scan.pdf» и «b/scan.pdf»), а временные картинки и тексты удаляются.
     """
     path = Path(path)
     out_dir = Path(out_dir or OUT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if ext_of(path) == '.pdf':
-        stem = platform_utils.ascii_filename(path.stem)
-        prefix = out_dir / stem
-        subprocess.run(['pdftoppm', '-r', '300', '-gray', '-png',
-                        str(path), str(prefix)], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        images = sorted(out_dir.glob(stem + '-*.png'))
-        return [run_tesseract(img, out_dir, psm) for img in images]
-    return [run_tesseract(path, out_dir, psm)]
+    with tempfile.TemporaryDirectory(prefix='ocr-', dir=str(out_dir)) as td:
+        td = Path(td)
+        if ext_of(path) == '.pdf':
+            subprocess.run(['pdftoppm', '-r', '300', '-gray', '-png',
+                            str(path), str(td / 'p')], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            images = sorted(td.glob('p-*.png'),
+                            key=lambda p: int(re.search(r'p-(\d+)', p.stem).group(1)))
+            return [run_tesseract(img, td, psm) for img in images]
+        return [run_tesseract(path, td, psm)]
 
 
 # ------------------------------------------------------------------- текст ----
